@@ -172,7 +172,12 @@ SERVER_CONFIG = {
     "online_server_url": os.environ.get("ONLINE_MUSIC_SERVER_URL", "").strip().rstrip("/"),
     "search_priority": os.environ.get("MUSIC_SEARCH_PRIORITY", "online_first").strip().lower(),
     "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
+    "enable_lyrics": os.environ.get("ENABLE_MUSIC_LYRICS", "0").strip().lower() in ("1", "true", "yes"),
 }
+
+FFMPEG_SAMPLE_RATE = str(os.environ.get("FFMPEG_SAMPLE_RATE", "24000")).strip() or "24000"
+FFMPEG_CHANNELS = str(os.environ.get("FFMPEG_CHANNELS", "1")).strip() or "1"
+FFMPEG_BITRATE = str(os.environ.get("FFMPEG_BITRATE", "64k")).strip() or "64k"
 
 _LRC_MEM_CACHE = collections.OrderedDict()
 _LRC_LOCK = threading.Lock()
@@ -218,7 +223,7 @@ def get_ffmpeg_bin():
 def get_ffmpeg_readrate_args(ffmpeg_bin):
     """Kiểm tra FFmpeg có hỗ trợ -readrate hay không và trả về cờ điều tiết luồng"""
     global _FFMPEG_READRATE_CAPABLE
-    rate_str = os.environ.get("FFMPEG_READRATE", "2.0").strip()
+    rate_str = os.environ.get("FFMPEG_READRATE", "1.5").strip()
     if rate_str in ("", "0", "off", "false"):
         return []
     if _FFMPEG_READRATE_CAPABLE is None:
@@ -230,7 +235,7 @@ def get_ffmpeg_readrate_args(ffmpeg_bin):
         except Exception:
             _FFMPEG_READRATE_CAPABLE = False
     if _FFMPEG_READRATE_CAPABLE:
-        return ["-readrate", rate_str, "-readrate_initial_burst", "5"]
+        return ["-readrate", rate_str, "-readrate_initial_burst", "2"]
     return []
 
 
@@ -844,13 +849,24 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         source = query.get("source", ["auto"])[0].lower()
         default_prefer = SERVER_CONFIG.get("search_priority", "online_first")
         prefer = query.get("prefer", [default_prefer])[0].lower()
+        lyrics_param = query.get("lyrics", [""])[0].strip().lower()
+        include_lyrics = (
+            lyrics_param in ("1", "true", "yes")
+            if lyrics_param
+            else bool(SERVER_CONFIG.get("enable_lyrics", False))
+        )
 
         if not song:
             self.send_json({"status": 400, "audio_url": "", "lyric_url": "", "message": "Missing 'song' parameter"}, status_code=400)
             return
 
-        print(f"\n[Request] Nhận yêu cầu: '{song}' - Ca sĩ: '{artist}' (Nguồn: {source}, Ưu tiên: {prefer})")
+        print(f"\n[Request] Nhận yêu cầu: '{song}' - Ca sĩ: '{artist}' (Nguồn: {source}, Ưu tiên: {prefer}, Lyrics: {'BẬT' if include_lyrics else 'TẮT'})")
         base_url = self._get_base_url()
+
+        def resolve_lyrics(title_q, artist_q, key_q):
+            if not include_lyrics:
+                return ""
+            return fetch_online_lyrics(title_q, artist_q, key_q, base_url)
 
         def try_local():
             local_file = search_local_music(song, artist)
@@ -859,7 +875,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             print(f"[Local] Đã tìm thấy bài hát local: {local_file}")
             audio_url = f"{base_url}/audio/{urllib.parse.quote(local_file)}"
             local_stem = os.path.splitext(local_file)[0]
-            lyric_url = fetch_online_lyrics(song or local_stem, artist, local_file, base_url)
+            lyric_url = resolve_lyrics(song or local_stem, artist, local_file)
             self.send_json({
                 "status": 200,
                 "audio_url": audio_url,
@@ -880,7 +896,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
                 if yt_url:
                     proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
-                    lyric_url = fetch_online_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song, base_url)
+                    lyric_url = resolve_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song)
                     self.send_json({
                         "status": 200,
                         "audio_url": proxy_audio_url,
@@ -896,12 +912,13 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             if not self.headers.get("X-XiaoZhi-HOP") and SERVER_CONFIG.get("online_server_url"):
                 up = search_upstream_server(song, artist, source)
                 if up:
-                    if not up.get("lyric_url"):
-                        up["lyric_url"] = fetch_online_lyrics(up["song_name"], up["artist_name"], up["song_name"], base_url)
+                    lyric_url = up.get("lyric_url", "") if include_lyrics else ""
+                    if include_lyrics and not lyric_url:
+                        lyric_url = resolve_lyrics(up["song_name"], up["artist_name"], up["song_name"])
                     self.send_json({
                         "status": 200,
                         "audio_url": up["audio_url"],
-                        "lyric_url": up["lyric_url"],
+                        "lyric_url": lyric_url,
                         "language": "vietnamese",
                         "source": up["source"],
                         "song_name": up["song_name"],
@@ -915,7 +932,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 need_tc = (zing_ext and zing_ext != "mp3") or (".m3u8" in zing_url.lower())
                 tc_suffix = "&transcode=mp3" if need_tc else ""
                 proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(zing_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
-                lyric_url = fetch_online_lyrics(song_title or song, song_artist or artist, song_title or song, base_url)
+                lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
                 self.send_json({
                     "status": 200,
                     "audio_url": proxy_audio_url,
@@ -932,7 +949,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 sc_url, sc_title, sc_safe, sc_artist = search_soundcloud(song, artist)
                 if sc_url:
                     proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_url)}&title={urllib.parse.quote(sc_safe or sc_title or song)}&transcode=mp3"
-                    lyric_url = fetch_online_lyrics(song or sc_title, sc_artist or artist, sc_safe or sc_title or song, base_url)
+                    lyric_url = resolve_lyrics(song or sc_title, sc_artist or artist, sc_safe or sc_title or song)
                     self.send_json({
                         "status": 200,
                         "audio_url": proxy_audio_url,
@@ -949,7 +966,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
                 if yt_url:
                     proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
-                    lyric_url = fetch_online_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song, base_url)
+                    lyric_url = resolve_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song)
                     self.send_json({
                         "status": 200,
                         "audio_url": proxy_audio_url,
@@ -1027,12 +1044,12 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         print(f"[Local Audio] '{filename}' không phải định dạng MP3 chuẩn -> transcode trực tiếp sang MP3 128kbps cho ESP32")
         self.stream_via_ffmpeg_transcode(file_path, title="", enable_cache=False)
 
-    def _throttle_stream(self, start_time, total_sent, burst_bytes=65536):
-        """Điều tiết tốc độ gửi MP3 (~48KB/s sau 64KB đầu) để ESP32 không bị dội tràn buffer"""
+    def _throttle_stream(self, start_time, total_sent, burst_bytes=24576):
+        """Điều tiết tốc độ gửi MP3 (~24KB/s sau 24KB đầu) để không làm đầy TCP/SSL chunk trên ESP32"""
         try:
-            pace_kbps = float(os.environ.get("STREAM_PACE_KBPS", "48"))
+            pace_kbps = float(os.environ.get("STREAM_PACE_KBPS", "24"))
         except ValueError:
-            pace_kbps = 48.0
+            pace_kbps = 24.0
         if pace_kbps <= 0 or total_sent <= burst_bytes:
             return
         expected_elapsed = (total_sent - burst_bytes) / (pace_kbps * 1024.0)
@@ -1041,7 +1058,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             time.sleep(min(delay, 0.5))
 
     def stream_via_ffmpeg_transcode(self, target_url, title, enable_cache=None):
-        """Dùng FFmpeg chuyển đổi luồng âm thanh sang MP3 128kbps stereo (mặc định không lưu cache đĩa)"""
+        """Dùng FFmpeg chuyển đổi luồng âm thanh sang MP3 nhẹ tối đa cho ESP32 (mặc định 24kHz mono 64kbps)"""
         ffmpeg_bin = get_ffmpeg_bin()
         if not ffmpeg_bin:
             print("[FFmpeg Transcode] Không tìm thấy FFmpeg! Hãy chạy server bằng start_server.bat hoặc cài static-ffmpeg.")
@@ -1053,7 +1070,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         cache_path = os.path.join(MUSIC_DIR, f"{safe_title}.mp3") if safe_title else None
         cache_tmp = (cache_path + ".part") if cache_path else None
 
-        print(f"[FFmpeg Transcode] Bắt đầu chuyển đổi và phát luồng MP3 cho ESP32: {title or os.path.basename(target_url)}")
+        print(f"[FFmpeg Transcode] Phát MP3 ({FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE}): {title or os.path.basename(target_url)}")
 
         is_remote = target_url.startswith(("http://", "https://"))
         cmd = [ffmpeg_bin]
@@ -1065,9 +1082,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             "-i", target_url,
             "-vn",
             "-acodec", "libmp3lame",
-            "-ar", "44100",
-            "-ac", "2",
-            "-b:a", "128k",
+            "-ar", FFMPEG_SAMPLE_RATE,
+            "-ac", FFMPEG_CHANNELS,
+            "-b:a", FFMPEG_BITRATE,
             "-write_xing", "0",
             "-id3v2_version", "0",
             "-f", "mp3",
@@ -1083,6 +1100,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
@@ -1279,6 +1297,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         priority_display = "Ưu tiên Online trước → Fallback Local" if SERVER_CONFIG.get("search_priority") != "local_first" else "Ưu tiên Local trước → Fallback Online"
         cache_enabled = bool(SERVER_CONFIG.get("enable_cache", False))
 
+        lyrics_enabled = bool(SERVER_CONFIG.get("enable_lyrics", False))
         html = f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -1346,7 +1365,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'CHƯA CÀI'}</span>
                 </li>
                 <li>Lời bài hát đồng bộ LRCLib (https://lrclib.net):
-                    <span class="feature-tag {'tag-active' if REQUESTS_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if REQUESTS_AVAILABLE else 'CHƯA CÀI'}</span>
+                    <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and lyrics_enabled) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and lyrics_enabled) else 'TẮT (Tối ưu RAM ESP32)'}</span>
                 </li>
                 <li>Auto-Cache MP3/LRC xuống đĩa:
                     <span class="feature-tag {'tag-active' if cache_enabled else 'tag-inactive'}">{'BẬT' if cache_enabled else 'TẮT (Stream thẳng - không tràn đĩa)'}</span>
@@ -1437,9 +1456,9 @@ def main():
     print(f"[*] Upstream Online URL  : {SERVER_CONFIG.get('online_server_url') or '(không dùng)'}")
     print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp)' if YTDLP_AVAILABLE else 'TẮT'}")
     print(f"[*] Zing MP3 (non-VIP)   : {'BẬT (yt-dlp + ac.mp3.zing.vn)' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'TẮT'}")
-    print(f"[*] Lyrics LRCLib        : {'BẬT (lrclib.net)' if REQUESTS_AVAILABLE else 'TẮT'}")
+    print(f"[*] Lyrics LRCLib        : {'BẬT (lrclib.net)' if (REQUESTS_AVAILABLE and SERVER_CONFIG.get('enable_lyrics')) else 'TẮT mặc định (tối ưu RAM ESP32)'}")
     ffmpeg_bin = get_ffmpeg_bin()
-    print(f"[*] FFmpeg Transcoder    : {'SẴN SÀNG (' + ffmpeg_bin + ')' if ffmpeg_bin else 'CHƯA CÓ (cần chạy start_server.bat)'}")
+    print(f"[*] FFmpeg Transcoder    : {'SẴN SÀNG (' + ffmpeg_bin + f', {FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE})' if ffmpeg_bin else 'CHƯA CÓ (cần chạy start_server.bat)'}")
     print("-" * 65)
     print(f"[*] CÂU LỆNH CÀI ĐẶT TRÊN ESP32:")
     print(f"    self.music.set_server(\"http://{local_ip}:{PORT}\")")
