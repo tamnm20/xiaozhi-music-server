@@ -1,0 +1,1442 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+XiaoZhi Dedicated Music Server (Server Nhạc Chuyên Dụng Cho ESP32 XiaoZhi)
+Hỗ trợ chế độ kết hợp Online-first -> Fallback Local:
+  1. Upstream Online Music Server (/stream_pcm bên ngoài nếu được cấu hình)
+  2. Zing MP3 (bài không VIP qua ac.mp3.zing.vn + yt-dlp)
+  3. SoundCloud miễn phí (yt-dlp scsearch3 + FFmpeg transcode MP3)
+  4. YouTube / YouTube Music (yt-dlp ytsearch1 + FFmpeg transcode MP3)
+  5. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
+  6. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache ./lyrics
+  7. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
+  8. Tự động lưu cache các bài stream sang MP3 vào ./music và Web Dashboard cấu hình trực tiếp
+"""
+
+import os
+import sys
+import json
+import socket
+import urllib.parse
+import unicodedata
+import mimetypes
+import re
+import time
+import hmac
+import hashlib
+import subprocess
+import shutil
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+# -------------------------------------------------------------
+# 0. Khởi tạo Static-FFmpeg nếu có
+# -------------------------------------------------------------
+try:
+    import static_ffmpeg
+    static_ffmpeg.add_paths()
+    print("[FFmpeg] Đã nạp thành công static-ffmpeg vào hệ thống.")
+except Exception:
+    pass
+
+FFMPEG_BIN = shutil.which("ffmpeg") or "ffmpeg"
+
+# -------------------------------------------------------------
+# 1. DNS Patch: Khắc phục triệt để lỗi [Errno 11004 / 11001] getaddrinfo failed trên Windows
+# -------------------------------------------------------------
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_CACHE = {}
+
+def _resolve_dns_udp(domain, dns_ip="8.8.8.8", timeout=1.5):
+    """Phân giải tên miền qua UDP DNS trực tiếp (8.8.8.8 hoặc 1.1.1.1)"""
+    try:
+        import struct
+        query_id = 0x5a6b
+        header = struct.pack('!HHHHHH', query_id, 0x0100, 1, 0, 0, 0)
+        qname = b''
+        for part in domain.split('.'):
+            qname += struct.pack('!B', len(part)) + part.encode('ascii')
+        qname += b'\x00'
+        qtype_qclass = struct.pack('!HH', 1, 1)  # Type A, Class IN
+        packet = header + qname + qtype_qclass
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        s.sendto(packet, (dns_ip, 53))
+        data, _ = s.recvfrom(1024)
+        s.close()
+
+        if len(data) < 12:
+            return None
+        ancount = struct.unpack('!H', data[6:8])[0]
+        if ancount == 0:
+            return None
+        idx = 12
+        while idx < len(data) and data[idx] != 0:
+            if (data[idx] & 0xc0) == 0xc0:
+                idx += 2
+                break
+            idx += data[idx] + 1
+        else:
+            idx += 1
+        idx += 4
+        for _ in range(ancount):
+            if idx >= len(data):
+                break
+            if (data[idx] & 0xc0) == 0xc0:
+                idx += 2
+            else:
+                while idx < len(data) and data[idx] != 0:
+                    idx += data[idx] + 1
+                idx += 1
+            rtype, rclass, ttl, rdlen = struct.unpack('!HHIH', data[idx:idx+10])
+            idx += 10
+            if rtype == 1 and rdlen == 4:
+                ip = '.'.join(str(b) for b in data[idx:idx+4])
+                return ip
+            idx += rdlen
+    except Exception:
+        pass
+    return None
+
+def _resolve_dns_doh(domain, timeout=2.0):
+    """Phân giải tên miền qua Cloudflare DoH (DNS over HTTPS) bằng IP thuần 1.1.1.1"""
+    try:
+        import urllib.request
+        import ssl
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        url = f"https://1.1.1.1/dns-query?name={domain}&type=A"
+        req = urllib.request.Request(url, headers={'Accept': 'application/dns-json'})
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+            for ans in data.get("Answer", []):
+                if ans.get("type") == 1:
+                    return ans.get("data")
+    except Exception:
+        pass
+    return None
+
+def resolve_domain(domain):
+    if domain in _DNS_CACHE:
+        return _DNS_CACHE[domain]
+    ip = _resolve_dns_udp(domain, "8.8.8.8") or _resolve_dns_udp(domain, "1.1.1.1") or _resolve_dns_doh(domain)
+    if ip:
+        _DNS_CACHE[domain] = ip
+        print(f"[DNS Patch] Phân giải thành công tên miền: {domain} -> {ip}")
+    return ip
+
+def patched_getaddrinfo(host, port, family=0, socktype=0, proto=0, flags=0):
+    target_family = socket.AF_INET if family == 0 else family
+    try:
+        return _ORIG_GETADDRINFO(host, port, target_family, socktype, proto, flags)
+    except socket.gaierror as e:
+        if isinstance(host, str) and not re.match(r'^\d+\.\d+\.\d+\.\d+$', host):
+            ip = resolve_domain(host)
+            if ip:
+                return _ORIG_GETADDRINFO(ip, port, socket.AF_INET, socktype, proto, flags)
+        raise e
+
+socket.getaddrinfo = patched_getaddrinfo
+
+
+# -------------------------------------------------------------
+# 2. Cấu hình Thư viện mở rộng & Đường dẫn
+# -------------------------------------------------------------
+try:
+    import requests
+    REQUESTS_AVAILABLE = True
+except ImportError:
+    REQUESTS_AVAILABLE = False
+
+try:
+    import yt_dlp
+    YTDLP_AVAILABLE = True
+except ImportError:
+    YTDLP_AVAILABLE = False
+
+import collections
+import threading
+
+PORT = int(os.environ.get("PORT", 5005))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MUSIC_DIR = os.path.join(BASE_DIR, "music")
+LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
+CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
+LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
+
+os.makedirs(MUSIC_DIR, exist_ok=True)
+os.makedirs(LYRICS_DIR, exist_ok=True)
+
+SERVER_CONFIG = {
+    "online_server_url": os.environ.get("ONLINE_MUSIC_SERVER_URL", "").strip().rstrip("/"),
+    "search_priority": os.environ.get("MUSIC_SEARCH_PRIORITY", "online_first").strip().lower(),
+    "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
+}
+
+_LRC_MEM_CACHE = collections.OrderedDict()
+_LRC_LOCK = threading.Lock()
+_LRC_MEM_MAX = 32
+_FFMPEG_READRATE_CAPABLE = None
+
+
+def load_server_config():
+    """Nạp cấu hình ưu tiên Online/Local và server /stream_pcm trực tuyến từ server_config.json"""
+    if not os.path.exists(CONFIG_FILE):
+        return
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            if "online_server_url" in data and not os.environ.get("ONLINE_MUSIC_SERVER_URL"):
+                SERVER_CONFIG["online_server_url"] = str(data["online_server_url"] or "").strip().rstrip("/")
+            if data.get("search_priority") in ("online_first", "local_first") and not os.environ.get("MUSIC_SEARCH_PRIORITY"):
+                SERVER_CONFIG["search_priority"] = data["search_priority"]
+            if "enable_cache" in data and not os.environ.get("ENABLE_MUSIC_CACHE"):
+                SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
+    except Exception as e:
+        print(f"[Config] Không thể đọc server_config.json: {e}")
+
+
+def save_server_config():
+    """Lưu cấu hình Online/Local ra server_config.json"""
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(SERVER_CONFIG, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[Config] Không thể ghi server_config.json: {e}")
+
+
+load_server_config()
+
+
+def get_ffmpeg_bin():
+    """Tìm đường dẫn thực thi FFmpeg (kể cả khi vừa được static_ffmpeg nạp)"""
+    return shutil.which("ffmpeg") or (FFMPEG_BIN if os.path.isabs(FFMPEG_BIN) and os.path.exists(FFMPEG_BIN) else None)
+
+
+def get_ffmpeg_readrate_args(ffmpeg_bin):
+    """Kiểm tra FFmpeg có hỗ trợ -readrate hay không và trả về cờ điều tiết luồng"""
+    global _FFMPEG_READRATE_CAPABLE
+    rate_str = os.environ.get("FFMPEG_READRATE", "2.0").strip()
+    if rate_str in ("", "0", "off", "false"):
+        return []
+    if _FFMPEG_READRATE_CAPABLE is None:
+        try:
+            help_out = subprocess.check_output(
+                [ffmpeg_bin, "-h", "full"], stderr=subprocess.STDOUT, text=True, errors="ignore", timeout=5
+            )
+            _FFMPEG_READRATE_CAPABLE = "-readrate " in help_out
+        except Exception:
+            _FFMPEG_READRATE_CAPABLE = False
+    if _FFMPEG_READRATE_CAPABLE:
+        return ["-readrate", rate_str, "-readrate_initial_burst", "5"]
+    return []
+
+
+def apply_ydl_cookies(ydl_opts):
+    """Nạp cookies.txt tùy chọn nếu deploy cloud cần vượt kiểm tra bot YouTube"""
+    cookies_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if not cookies_path:
+        default_cookies = os.path.join(BASE_DIR, "cookies.txt")
+        if os.path.isfile(default_cookies):
+            cookies_path = default_cookies
+    if cookies_path and os.path.isfile(cookies_path):
+        ydl_opts["cookiefile"] = cookies_path
+    return ydl_opts
+
+
+def _parse_mp3_frame_header(hdr_bytes):
+    """Kiểm tra 4 byte header MPEG Layer 3; trả về (version, srate_idx, frame_len) hoặc None"""
+    if len(hdr_bytes) < 4:
+        return None
+    val = int.from_bytes(hdr_bytes[:4], 'big')
+    if (val >> 21) != 0x7FF:
+        return None
+    ver = (val >> 19) & 3
+    layer = (val >> 17) & 3
+    br_idx = (val >> 12) & 0xF
+    sr_idx = (val >> 10) & 3
+    pad = (val >> 9) & 1
+    if ver == 1 or layer != 1 or br_idx == 0 or br_idx == 15 or sr_idx == 3:
+        return None
+    bitrate_v1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+    bitrate_v2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+    srate_map = {
+        3: (44100, 48000, 32000),
+        2: (22050, 24000, 16000),
+        0: (11025, 12000, 8000),
+    }
+    br = (bitrate_v1 if ver == 3 else bitrate_v2)[br_idx]
+    sr = srate_map[ver][sr_idx]
+    frame_len = ((144000 if ver == 3 else 72000) * br // sr) + pad
+    if frame_len < 16:
+        return None
+    return ver, sr_idx, frame_len
+
+
+def is_valid_mp3_file(file_path):
+    """Xác minh file thực sự là MP3 Layer 3 (bỏ qua ID3v2 mọi kích thước, loại trừ MP4/DASH/M4A/WAV/OGG)"""
+    try:
+        file_size = os.path.getsize(file_path)
+        if file_size < 128:
+            return False
+        with open(file_path, 'rb') as f:
+            head = f.read(12)
+            if len(head) < 12:
+                return False
+            if head[:4] in (b'RIFF', b'OggS', b'fLaC', b'\x1a\x45\xdf\xa3') or head[4:8] == b'ftyp':
+                return False
+
+            offset = 0
+            while offset + 10 < file_size:
+                f.seek(offset)
+                tag_hdr = f.read(10)
+                if len(tag_hdr) < 10:
+                    return False
+                if (
+                    tag_hdr[:3] == b'ID3'
+                    and tag_hdr[3] < 0xFF
+                    and tag_hdr[4] < 0xFF
+                    and all((b & 0x80) == 0 for b in tag_hdr[6:10])
+                ):
+                    tag_size = (
+                        ((tag_hdr[6] & 0x7F) << 21)
+                        | ((tag_hdr[7] & 0x7F) << 14)
+                        | ((tag_hdr[8] & 0x7F) << 7)
+                        | (tag_hdr[9] & 0x7F)
+                    )
+                    footer_size = 10 if (tag_hdr[5] & 0x10) else 0
+                    offset += 10 + tag_size + footer_size
+                else:
+                    break
+
+            if offset + 32 >= file_size:
+                return False
+
+            f.seek(offset)
+            buf = f.read(8192)
+            for pos in range(0, len(buf) - 4):
+                parsed = _parse_mp3_frame_header(buf[pos:pos + 4])
+                if not parsed:
+                    continue
+                ver, sr_idx, frame_len = parsed
+                next_pos = offset + pos + frame_len
+                if next_pos + 4 > file_size:
+                    continue
+                f.seek(next_pos)
+                next_parsed = _parse_mp3_frame_header(f.read(4))
+                if next_parsed and next_parsed[0] == ver and next_parsed[1] == sr_idx:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def get_local_ip():
+    """Lấy địa chỉ IP nội mạng LAN của máy tính đang chạy server"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def remove_accents(input_str):
+    """Chuẩn hóa chuỗi tiếng Việt thành không dấu để so khớp tìm kiếm"""
+    if not input_str:
+        return ""
+    nfkd_form = unicodedata.normalize('NFKD', input_str)
+    no_accents = ''.join([c for c in nfkd_form if not unicodedata.combining(c)])
+    no_accents = no_accents.replace('đ', 'd').replace('Đ', 'D')
+    return no_accents.lower().strip()
+
+
+def sanitize_filename(name):
+    """Tạo tên file an toàn trên Windows"""
+    return "".join(c for c in name if c.isalnum() or c in (' ', '-', '_', '.')).strip()
+
+
+# -------------------------------------------------------------
+# 3. Tìm kiếm Kho nhạc Cục bộ (Local MP3)
+# -------------------------------------------------------------
+def search_local_music(song_name, artist_name=""):
+    """Tìm kiếm bài hát trong thư mục local music/"""
+    song_norm = remove_accents(song_name)
+    artist_norm = remove_accents(artist_name)
+    
+    candidates = []
+    for f in os.listdir(MUSIC_DIR):
+        if not f.lower().endswith(LOCAL_AUDIO_EXTENSIONS):
+            continue
+        f_norm = remove_accents(os.path.splitext(f)[0])
+        score = 0
+        
+        # Khớp chính xác hoặc chứa tên bài hát
+        if song_norm and song_norm in f_norm:
+            score += 10
+        if artist_norm and artist_norm in f_norm:
+            score += 5
+            
+        words = song_norm.split()
+        matched_words = sum(1 for w in words if len(w) > 1 and w in f_norm)
+        score += matched_words
+        
+        if score > 0:
+            candidates.append((score, f))
+            
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+    return None
+
+
+# -------------------------------------------------------------
+# 4. Chuẩn hóa tên bài hát, Lyrics Online (LRCLib) & Upstream Server
+# -------------------------------------------------------------
+class _QuietYdlLogger:
+    """Bộ lọc log yt-dlp để bỏ qua thông báo VIP ồn ào"""
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+def is_title_match(query_song, candidate_title):
+    """Kiểm tra tên bài hát khớp tương đối (không dấu) để tránh nhận nhầm kết quả"""
+    q_norm = remove_accents(query_song)
+    c_norm = remove_accents(candidate_title)
+    if not q_norm or not c_norm:
+        return False
+    if q_norm in c_norm or c_norm in q_norm:
+        return True
+    words = [w for w in re.split(r'\W+', q_norm) if len(w) >= 2]
+    if not words:
+        return q_norm in c_norm
+    return all(re.search(rf'\b{re.escape(w)}\b', c_norm) for w in words)
+
+
+def find_local_lrc_for_song(song_name, cache_key=""):
+    """Tìm file .lrc đã có trong thư mục lyrics/"""
+    candidates = []
+    if cache_key:
+        stem = os.path.splitext(cache_key)[0]
+        candidates.extend([f"{stem}.lrc", f"{sanitize_filename(stem)}.lrc"])
+    if song_name:
+        candidates.append(f"{sanitize_filename(song_name)}.lrc")
+
+    for cand in candidates:
+        if cand and os.path.exists(os.path.join(LYRICS_DIR, cand)):
+            return cand
+
+    song_norm = remove_accents(song_name)
+    if not song_norm:
+        return None
+    for f in os.listdir(LYRICS_DIR):
+        if not f.lower().endswith(".lrc"):
+            continue
+        f_norm = remove_accents(os.path.splitext(f)[0])
+        if song_norm == f_norm or is_title_match(song_name, os.path.splitext(f)[0]):
+            return f
+    return None
+
+
+def fetch_online_lyrics(song_name, artist_name="", cache_key="", base_url=""):
+    """Tìm lời bài hát đồng bộ (.lrc) miễn phí qua LRCLib (cache RAM giới hạn 32 bài, chỉ ghi đĩa nếu bật cache)"""
+    local_lrc = find_local_lrc_for_song(song_name, cache_key)
+    if local_lrc:
+        return f"{base_url}/lyrics/{urllib.parse.quote(local_lrc)}"
+
+    lrc_stem = sanitize_filename(os.path.splitext(cache_key or song_name)[0]) or sanitize_filename(song_name)
+    if lrc_stem:
+        mem_key = f"{lrc_stem}.lrc"
+        with _LRC_LOCK:
+            if mem_key in _LRC_MEM_CACHE:
+                _LRC_MEM_CACHE.move_to_end(mem_key)
+                return f"{base_url}/lyrics/{urllib.parse.quote(mem_key)}"
+
+    if not REQUESTS_AVAILABLE or not song_name:
+        return ""
+
+    generic_artists = {"", "local library", "online v-pop", "youtube", "soundcloud", "zing mp3"}
+    clean_artist = "" if artist_name.lower() in generic_artists else artist_name.strip()
+    queries = []
+    if clean_artist:
+        queries.append(f"{song_name} {clean_artist}".strip())
+    queries.append(song_name.strip())
+
+    artist_norm = remove_accents(clean_artist)
+    for q in queries:
+        try:
+            resp = requests.get("https://lrclib.net/api/search", params={"q": q}, timeout=4)
+            if resp.status_code != 200:
+                continue
+            items = resp.json()
+            if not isinstance(items, list):
+                continue
+
+            best_lrc = None
+            for item in items:
+                synced = item.get("syncedLyrics") or ""
+                track = item.get("trackName") or item.get("name") or ""
+                if not synced or not is_title_match(song_name, track):
+                    continue
+                item_artist = remove_accents(item.get("artistName") or "")
+                if artist_norm and artist_norm in item_artist:
+                    best_lrc = synced
+                    break
+                if best_lrc is None:
+                    best_lrc = synced
+
+            if best_lrc and lrc_stem:
+                lrc_filename = f"{lrc_stem}.lrc"
+                if SERVER_CONFIG.get("enable_cache"):
+                    with open(os.path.join(LYRICS_DIR, lrc_filename), "w", encoding="utf-8") as f:
+                        f.write(best_lrc)
+                    print(f"[Lyrics] Đã tải và lưu lời bài hát vào lyrics/: {lrc_filename}")
+                else:
+                    with _LRC_LOCK:
+                        _LRC_MEM_CACHE[lrc_filename] = best_lrc
+                        _LRC_MEM_CACHE.move_to_end(lrc_filename)
+                        while len(_LRC_MEM_CACHE) > _LRC_MEM_MAX:
+                            _LRC_MEM_CACHE.popitem(last=False)
+                    print(f"[Lyrics] Đã tải lời bài hát vào RAM (không lưu đĩa): {lrc_filename}")
+                return f"{base_url}/lyrics/{urllib.parse.quote(lrc_filename)}"
+        except Exception as e:
+            print(f"[Lyrics] Lỗi truy vấn LRCLib: {e}")
+    return ""
+
+
+def resolve_upstream_url(base_url, url_or_path):
+    """Chuyển đường dẫn tương đối từ server upstream thành URL đầy đủ"""
+    if not url_or_path:
+        return ""
+    if url_or_path.startswith(("http://", "https://")):
+        return url_or_path
+    clean_base = base_url.rstrip("/")
+    clean_path = url_or_path if url_or_path.startswith("/") else "/" + url_or_path
+    return clean_base + clean_path
+
+
+def search_upstream_server(song, artist="", source="auto"):
+    """Thử truy vấn một Music Server /stream_pcm trực tuyến bên ngoài (nếu người dùng cấu hình)"""
+    upstream_url = SERVER_CONFIG.get("online_server_url", "").strip().rstrip("/")
+    if not upstream_url or not REQUESTS_AVAILABLE:
+        return None
+
+    try:
+        parsed = urllib.parse.urlparse(upstream_url)
+        up_host = (parsed.hostname or "").lower()
+        up_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if up_host in ("localhost", "127.0.0.1", "0.0.0.0", get_local_ip().lower()) and up_port == PORT:
+            print(f"[Upstream] Bỏ qua {upstream_url} vì trỏ về chính server này (tránh vòng lặp).")
+            return None
+
+        params = {
+            "song": song,
+            "artist": artist,
+            "source": source,
+            "prefer_language": "vietnamese",
+            "language_priority": "vi,en,zh",
+        }
+        print(f"[Upstream] Đang tìm trên server trực tuyến: {upstream_url}/stream_pcm?song={song}")
+        resp = requests.get(
+            f"{upstream_url}/stream_pcm",
+            params=params,
+            headers={"X-XiaoZhi-HOP": "1", "Accept": "application/json"},
+            timeout=6,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            raw_audio = (data.get("audio_url") or "").strip()
+            if raw_audio:
+                raw_lyric = (data.get("lyric_url") or "").strip()
+                return {
+                    "audio_url": resolve_upstream_url(upstream_url, raw_audio),
+                    "lyric_url": resolve_upstream_url(upstream_url, raw_lyric) if raw_lyric else "",
+                    "song_name": data.get("song_name") or song,
+                    "artist_name": data.get("artist_name") or artist or "Online Server",
+                    "source": data.get("source") or "upstream_online",
+                }
+        else:
+            print(f"[Upstream] Server trực tuyến trả về HTTP {resp.status_code}, chuyển sang nguồn khác...")
+    except Exception as e:
+        print(f"[Upstream] Lỗi kết nối server trực tuyến '{upstream_url}': {e}")
+    return None
+
+
+# -------------------------------------------------------------
+# 5. Tìm kiếm Nhạc Việt Online Miễn Phí (Zing MP3 Non-VIP, SoundCloud, YouTube)
+# -------------------------------------------------------------
+def search_online_vietnamese(query, artist=""):
+    """Tìm bài hát trên Zing MP3 (gợi ý ac.mp3.zing.vn + trích xuất yt-dlp với bài không phải VIP)"""
+    if not REQUESTS_AVAILABLE or not YTDLP_AVAILABLE:
+        return None, None, None, None, None
+
+    search_query = f"{query} {artist}".strip()
+    try:
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Referer': 'https://zingmp3.vn/'
+        }
+        url = f"http://ac.mp3.zing.vn/complete?type=song&num=5&query={urllib.parse.quote(search_query)}"
+        resp = requests.get(url, headers=headers, timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get('data') and len(data['data']) > 0:
+                song_list = data['data'][0].get('song', [])
+                ydl_opts = {
+                    'format': 'bestaudio/best',
+                    'noplaylist': True,
+                    'quiet': True,
+                    'no_warnings': True,
+                    'logger': _QuietYdlLogger(),
+                    'socket_timeout': 8,
+                }
+                for song in song_list[:3]:
+                    song_id = song.get('id')
+                    song_title = song.get('name', query)
+                    song_artist = song.get('artist', artist or 'V-Pop')
+                    if not song_id:
+                        continue
+                    print(f"[ZingMP3] Kiểm tra bài hát: '{song_title}' - {song_artist} (ID: {song_id})")
+                    try:
+                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                            info = ydl.extract_info(f"https://zingmp3.vn/bai-hat/{song_id}.html", download=False)
+                        stream_url = info.get('url') if info else None
+                        if stream_url:
+                            ext = (info.get('ext') or '').lower()
+                            print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'})!")
+                            return stream_url, f"{song_title} - {song_artist}", song_title, song_artist, ext
+                    except Exception:
+                        print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử nguồn khác...")
+    except Exception as e:
+        print(f"[ZingMP3] Lỗi tìm kiếm: {e}")
+
+    return None, None, None, None, None
+
+
+def search_soundcloud(query, artist=""):
+    """Tìm kiếm & lấy stream nhạc Việt miễn phí từ SoundCloud qua yt-dlp"""
+    if not YTDLP_AVAILABLE:
+        return None, None, None, None
+
+    search_query = f"{query} {artist}".strip()
+    print(f"[SoundCloud] Đang tìm kiếm trên SoundCloud: '{search_query}'...")
+
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'logger': _QuietYdlLogger(),
+        'extract_flat': False,
+        'socket_timeout': 12,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"scsearch3:{search_query}", download=False)
+        entries = [e for e in (info.get('entries') or []) if e and e.get('url')]
+        if entries:
+            # Ưu tiên bản full (>= 45s) và khớp tên bài hát; tránh snippet preview ngắn 30s
+            chosen = None
+            for e in entries:
+                if is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45:
+                    chosen = e
+                    break
+            if not chosen:
+                for e in entries:
+                    if (e.get('duration') or 0) >= 45:
+                        chosen = e
+                        break
+            if not chosen:
+                chosen = entries[0]
+
+            audio_url = chosen.get('url')
+            title = chosen.get('title') or query
+            uploader = chosen.get('uploader') or artist or "SoundCloud"
+            safe_title = sanitize_filename(title)
+            print(f"[SoundCloud] Tìm thấy bài hát: {title} ({uploader})")
+            return audio_url, title, safe_title, uploader
+    except Exception as e:
+        print(f"[SoundCloud] Lỗi tìm kiếm yt-dlp: {e}")
+
+    return None, None, None, None
+
+
+def search_youtube(query, artist=""):
+    """Tìm kiếm và lấy URL audio stream từ YouTube sử dụng yt-dlp"""
+    if not YTDLP_AVAILABLE:
+        print("[YouTube] yt-dlp chưa được cài đặt.")
+        return None, None, None, None
+
+    search_query = f"{query} {artist}".strip()
+    print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
+
+    ydl_opts = apply_ydl_cookies({
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'logger': _QuietYdlLogger(),
+        'default_search': 'ytsearch1',
+        'extract_flat': False,
+        'socket_timeout': 12,
+    })
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{search_query}", download=False)
+            if 'entries' in info and len(info['entries']) > 0:
+                entry = info['entries'][0]
+                audio_url = entry.get('url')
+                title = entry.get('title', query)
+                uploader = entry.get('uploader') or artist or "YouTube"
+                safe_title = sanitize_filename(title)
+                print(f"[YouTube] Tìm thấy bài hát: {title}")
+                return audio_url, title, safe_title, uploader
+    except Exception as e:
+        print(f"[YouTube] Lỗi tìm kiếm yt-dlp: {e}")
+
+    return None, None, None, None
+
+
+# -------------------------------------------------------------
+# 6. HTTP Server Handler
+# -------------------------------------------------------------
+class MusicServerHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        sys.stdout.write("[%s] %s\n" % (self.log_date_time_string(), format % args))
+
+    def _get_base_url(self):
+        host_header = (self.headers.get("Host") or "").strip()
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip() or "http"
+        if host_header:
+            return f"{proto}://{host_header}"
+        return f"http://{get_local_ip()}:{PORT}"
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/" or path == "/status":
+            self.send_dashboard()
+            return
+
+        if path == "/config":
+            self.send_json({"success": True, "config": SERVER_CONFIG})
+            return
+
+        if path == "/stream_pcm":
+            self.handle_stream_pcm(query)
+            return
+
+        if path.startswith("/audio/"):
+            filename = urllib.parse.unquote(path[7:])
+            self.handle_local_audio(filename)
+            return
+
+        if path.startswith("/lyrics/"):
+            filename = urllib.parse.unquote(path[8:])
+            with _LRC_LOCK:
+                mem_lrc = _LRC_MEM_CACHE.get(filename)
+            if mem_lrc is not None:
+                body = mem_lrc.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.serve_file(os.path.join(LYRICS_DIR, filename), "text/plain")
+            return
+
+        if path == "/proxy_stream":
+            self.handle_proxy_stream(query)
+            return
+
+        if path == "/gemini_ask":
+            self.handle_gemini_ask(query)
+            return
+
+        self.send_error(404, "Endpoint not found")
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/config":
+            self.send_error(404, "Endpoint not found")
+            return
+
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(content_len, 4096))
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as e:
+            self.send_json({"success": False, "message": f"Invalid JSON: {e}"}, status_code=400)
+            return
+
+        if "online_server_url" in data:
+            SERVER_CONFIG["online_server_url"] = str(data["online_server_url"] or "").strip().rstrip("/")
+        if data.get("search_priority") in ("online_first", "local_first"):
+            SERVER_CONFIG["search_priority"] = data["search_priority"]
+        if "enable_cache" in data:
+            SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
+
+        save_server_config()
+        print(
+            f"[Config] Đã cập nhật: priority={SERVER_CONFIG['search_priority']}, "
+            f"cache={SERVER_CONFIG['enable_cache']}, upstream='{SERVER_CONFIG['online_server_url']}'"
+        )
+        self.send_json({"success": True, "config": SERVER_CONFIG})
+
+    def handle_gemini_ask(self, query):
+        q = query.get("q", [""])[0].strip()
+        model = query.get("model", ["gemini-2.5-flash"])[0].strip()
+        if not q:
+            self.send_json({"success": False, "message": "Missing question 'q'"}, 400)
+            return
+
+        print(f"\n[Gemini AI] Nhận câu hỏi: '{q}' (Model: {model})")
+        api_key = os.environ.get("GEMINI_API_KEY", "")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = {
+            "contents": [{"parts": [{"text": q}]}],
+            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800}
+        }
+        try:
+            req_data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"})
+            resp = urllib.request.urlopen(req, timeout=15)
+            data = json.loads(resp.read().decode("utf-8"))
+            answer = data["candidates"][0]["content"]["parts"][0]["text"]
+            print(f"[Gemini AI] Trả lời thành công: '{answer[:80]}...'")
+            self.send_json({"success": True, "answer": answer, "source": f"Google {model}"})
+        except Exception as e:
+            print(f"[Gemini AI] Lỗi truy vấn: {e}")
+            self.send_json({"success": False, "message": str(e)}, 500)
+
+    def handle_stream_pcm(self, query):
+        song = query.get("song", [""])[0].strip()
+        artist = query.get("artist", [""])[0].strip()
+        source = query.get("source", ["auto"])[0].lower()
+        default_prefer = SERVER_CONFIG.get("search_priority", "online_first")
+        prefer = query.get("prefer", [default_prefer])[0].lower()
+
+        if not song:
+            self.send_json({"status": 400, "audio_url": "", "lyric_url": "", "message": "Missing 'song' parameter"}, status_code=400)
+            return
+
+        print(f"\n[Request] Nhận yêu cầu: '{song}' - Ca sĩ: '{artist}' (Nguồn: {source}, Ưu tiên: {prefer})")
+        base_url = self._get_base_url()
+
+        def try_local():
+            local_file = search_local_music(song, artist)
+            if not local_file:
+                return False
+            print(f"[Local] Đã tìm thấy bài hát local: {local_file}")
+            audio_url = f"{base_url}/audio/{urllib.parse.quote(local_file)}"
+            local_stem = os.path.splitext(local_file)[0]
+            lyric_url = fetch_online_lyrics(song or local_stem, artist, local_file, base_url)
+            self.send_json({
+                "status": 200,
+                "audio_url": audio_url,
+                "lyric_url": lyric_url,
+                "language": "vietnamese",
+                "source": "local",
+                "song_name": local_stem,
+                "artist_name": artist or "Local Library",
+            })
+            return True
+
+        def try_online():
+            yt_tried = False
+
+            # Ưu tiên YouTube nếu được chỉ định ?source=youtube
+            if source == "youtube" and YTDLP_AVAILABLE:
+                yt_tried = True
+                yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
+                if yt_url:
+                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
+                    lyric_url = fetch_online_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song, base_url)
+                    self.send_json({
+                        "status": 200,
+                        "audio_url": proxy_audio_url,
+                        "lyric_url": lyric_url,
+                        "language": "vietnamese",
+                        "source": "youtube",
+                        "song_name": yt_title or song,
+                        "artist_name": yt_artist or artist or "YouTube",
+                    })
+                    return True
+
+            # Nguồn 1: Upstream Online /stream_pcm server nếu người dùng có cấu hình
+            if not self.headers.get("X-XiaoZhi-HOP") and SERVER_CONFIG.get("online_server_url"):
+                up = search_upstream_server(song, artist, source)
+                if up:
+                    if not up.get("lyric_url"):
+                        up["lyric_url"] = fetch_online_lyrics(up["song_name"], up["artist_name"], up["song_name"], base_url)
+                    self.send_json({
+                        "status": 200,
+                        "audio_url": up["audio_url"],
+                        "lyric_url": up["lyric_url"],
+                        "language": "vietnamese",
+                        "source": up["source"],
+                        "song_name": up["song_name"],
+                        "artist_name": up["artist_name"],
+                    })
+                    return True
+
+            # Nguồn 2: Zing MP3 (bài không phải VIP qua yt-dlp)
+            zing_url, _, song_title, song_artist, zing_ext = search_online_vietnamese(song, artist)
+            if zing_url:
+                need_tc = (zing_ext and zing_ext != "mp3") or (".m3u8" in zing_url.lower())
+                tc_suffix = "&transcode=mp3" if need_tc else ""
+                proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(zing_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
+                lyric_url = fetch_online_lyrics(song_title or song, song_artist or artist, song_title or song, base_url)
+                self.send_json({
+                    "status": 200,
+                    "audio_url": proxy_audio_url,
+                    "lyric_url": lyric_url,
+                    "language": "vietnamese",
+                    "source": "zingmp3",
+                    "song_name": song_title or song,
+                    "artist_name": song_artist or artist or "Online V-Pop",
+                })
+                return True
+
+            # Nguồn 3: SoundCloud (miễn phí, nhạc Việt/Remix/Acoustic rất đầy đủ)
+            if YTDLP_AVAILABLE:
+                sc_url, sc_title, sc_safe, sc_artist = search_soundcloud(song, artist)
+                if sc_url:
+                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_url)}&title={urllib.parse.quote(sc_safe or sc_title or song)}&transcode=mp3"
+                    lyric_url = fetch_online_lyrics(song or sc_title, sc_artist or artist, sc_safe or sc_title or song, base_url)
+                    self.send_json({
+                        "status": 200,
+                        "audio_url": proxy_audio_url,
+                        "lyric_url": lyric_url,
+                        "language": "vietnamese",
+                        "source": "soundcloud",
+                        "song_name": sc_title or song,
+                        "artist_name": sc_artist or artist or "SoundCloud",
+                    })
+                    return True
+
+            # Nguồn 4: YouTube / YouTube Music fallback
+            if YTDLP_AVAILABLE and not yt_tried:
+                yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
+                if yt_url:
+                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
+                    lyric_url = fetch_online_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song, base_url)
+                    self.send_json({
+                        "status": 200,
+                        "audio_url": proxy_audio_url,
+                        "lyric_url": lyric_url,
+                        "language": "vietnamese",
+                        "source": "youtube",
+                        "song_name": yt_title or song,
+                        "artist_name": yt_artist or artist or "YouTube",
+                    })
+                    return True
+
+            return False
+
+        if source == "local":
+            if try_local():
+                return
+        elif prefer == "local_first":
+            if try_local():
+                return
+            print(f"[Fallback Online] Không thấy '{song}' ở Local -> thử các nguồn trực tuyến...")
+            if try_online():
+                return
+        else:
+            if try_online():
+                return
+            print(f"[Fallback Local] Không tìm thấy '{song}' ở nguồn trực tuyến -> chuyển sang kho Local...")
+            if try_local():
+                return
+
+        print(f"[Error] Không tìm thấy bài hát: '{song}'")
+        self.send_json({
+            "status": 404,
+            "audio_url": "",
+            "lyric_url": "",
+            "message": f"Không tìm thấy bài hát '{song}' trên các nguồn trực tuyến lẫn kho Local"
+        }, status_code=404)
+
+    def handle_proxy_stream(self, query):
+        """Truyền luồng âm thanh cho ESP32 kèm transcode sang MP3 và auto-cache"""
+        target_url = query.get("url", [""])[0]
+        title = query.get("title", [""])[0]
+        transcode = query.get("transcode", [""])[0].lower()
+
+        if not target_url:
+            self.send_error(400, "Missing url parameter")
+            return
+
+        lower_url = target_url.lower()
+        needs_transcode = (
+            ("googlevideo.com" in lower_url)
+            or ("youtube.com" in lower_url)
+            or ("soundcloud.com" in lower_url)
+            or ("sndcdn.com" in lower_url)
+            or (".m3u8" in lower_url)
+            or (transcode == "mp3")
+        )
+
+        if needs_transcode:
+            self.stream_via_ffmpeg_transcode(target_url, title)
+        else:
+            self.stream_direct_mp3(target_url, title)
+
+    def handle_local_audio(self, filename):
+        """Phục vụ file nhạc local; tự động transcode bằng FFmpeg nếu không phải MP3 chuẩn"""
+        real_music_dir = os.path.realpath(MUSIC_DIR)
+        file_path = os.path.realpath(os.path.join(MUSIC_DIR, filename))
+        if not file_path.startswith(real_music_dir + os.sep) or not os.path.isfile(file_path):
+            self.send_error(404, "File Not Found")
+            return
+
+        if is_valid_mp3_file(file_path):
+            self.serve_file(file_path, "audio/mpeg")
+            return
+
+        print(f"[Local Audio] '{filename}' không phải định dạng MP3 chuẩn -> transcode trực tiếp sang MP3 128kbps cho ESP32")
+        self.stream_via_ffmpeg_transcode(file_path, title="", enable_cache=False)
+
+    def _throttle_stream(self, start_time, total_sent, burst_bytes=65536):
+        """Điều tiết tốc độ gửi MP3 (~48KB/s sau 64KB đầu) để ESP32 không bị dội tràn buffer"""
+        try:
+            pace_kbps = float(os.environ.get("STREAM_PACE_KBPS", "48"))
+        except ValueError:
+            pace_kbps = 48.0
+        if pace_kbps <= 0 or total_sent <= burst_bytes:
+            return
+        expected_elapsed = (total_sent - burst_bytes) / (pace_kbps * 1024.0)
+        delay = expected_elapsed - (time.monotonic() - start_time)
+        if delay > 0.005:
+            time.sleep(min(delay, 0.5))
+
+    def stream_via_ffmpeg_transcode(self, target_url, title, enable_cache=None):
+        """Dùng FFmpeg chuyển đổi luồng âm thanh sang MP3 128kbps stereo (mặc định không lưu cache đĩa)"""
+        ffmpeg_bin = get_ffmpeg_bin()
+        if not ffmpeg_bin:
+            print("[FFmpeg Transcode] Không tìm thấy FFmpeg! Hãy chạy server bằng start_server.bat hoặc cài static-ffmpeg.")
+            self.send_error(500, "FFmpeg binary not available for transcoding")
+            return
+
+        should_cache = SERVER_CONFIG.get("enable_cache", False) if enable_cache is None else bool(enable_cache)
+        safe_title = sanitize_filename(title) if (should_cache and title) else ""
+        cache_path = os.path.join(MUSIC_DIR, f"{safe_title}.mp3") if safe_title else None
+        cache_tmp = (cache_path + ".part") if cache_path else None
+
+        print(f"[FFmpeg Transcode] Bắt đầu chuyển đổi và phát luồng MP3 cho ESP32: {title or os.path.basename(target_url)}")
+
+        is_remote = target_url.startswith(("http://", "https://"))
+        cmd = [ffmpeg_bin]
+        if is_remote:
+            cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+        cmd.extend(get_ffmpeg_readrate_args(ffmpeg_bin))
+        cmd.extend([
+            "-loglevel", "error",
+            "-i", target_url,
+            "-vn",
+            "-acodec", "libmp3lame",
+            "-ar", "44100",
+            "-ac", "2",
+            "-b:a", "128k",
+            "-write_xing", "0",
+            "-id3v2_version", "0",
+            "-f", "mp3",
+            "pipe:1"
+        ])
+
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[FFmpeg Transcode] Lỗi khởi chạy FFmpeg: {e}")
+            self.send_error(500, f"FFmpeg execution failed: {e}")
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+        cache_file = None
+        if cache_tmp and not os.path.exists(cache_path):
+            try:
+                cache_file = open(cache_tmp, "wb")
+            except Exception:
+                cache_file = None
+
+        total_sent = 0
+        eof_clean = False
+        start_time = time.monotonic()
+        try:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    eof_clean = True
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    total_sent += len(chunk)
+                    if cache_file:
+                        cache_file.write(chunk)
+                    self._throttle_stream(start_time, total_sent)
+                except ConnectionError:
+                    print("[FFmpeg Transcode] ESP32 đã ngắt kết nối (dừng phát bài hoặc chuyển bài).")
+                    break
+        finally:
+            try:
+                if eof_clean:
+                    proc.wait(timeout=3)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if cache_file:
+                cache_file.close()
+                if eof_clean and proc.returncode == 0 and total_sent > 100 * 1024:
+                    os.replace(cache_tmp, cache_path)
+                    print(f"[Cache] Đã lưu trọn vẹn bài hát vào music/: {safe_title}.mp3 ({total_sent} bytes)")
+                else:
+                    try:
+                        os.remove(cache_tmp)
+                    except Exception:
+                        pass
+
+        print(f"[FFmpeg Transcode] Hoàn tất truyền {total_sent} bytes MP3 cho ESP32.")
+
+    def stream_direct_mp3(self, target_url, title, enable_cache=None):
+        """Stream trực tiếp MP3 gốc từ CDN về ESP32 (mặc định không lưu cache đĩa)"""
+        if not REQUESTS_AVAILABLE:
+            self.send_error(500, "Requests library not available")
+            return
+
+        should_cache = SERVER_CONFIG.get("enable_cache", False) if enable_cache is None else bool(enable_cache)
+        print(f"[Direct Proxy] Bắt đầu truyền luồng MP3 cho ESP32: {title}")
+
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Referer': 'https://zingmp3.vn/',
+            'Accept': '*/*'
+        }
+        if 'Range' in self.headers:
+            headers['Range'] = self.headers['Range']
+
+        try:
+            resp = requests.get(target_url, headers=headers, stream=True, allow_redirects=True, timeout=20)
+            status_code = resp.status_code
+
+            if status_code in (200, 206):
+                self.send_response(status_code)
+                self.send_header("Content-Type", "audio/mpeg")
+                if 'Content-Length' in resp.headers:
+                    self.send_header("Content-Length", resp.headers['Content-Length'])
+                if 'Accept-Ranges' in resp.headers:
+                    self.send_header("Accept-Ranges", resp.headers['Accept-Ranges'])
+                if 'Content-Range' in resp.headers:
+                    self.send_header("Content-Range", resp.headers['Content-Range'])
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+
+                safe_title = sanitize_filename(title) if (should_cache and title) else ""
+                cache_path = os.path.join(MUSIC_DIR, f"{safe_title}.mp3") if safe_title else None
+                cache_tmp = (cache_path + ".part") if cache_path else None
+                cache_file = None
+                if cache_tmp and not os.path.exists(cache_path):
+                    try:
+                        cache_file = open(cache_tmp, "wb")
+                    except Exception:
+                        cache_file = None
+
+                total_sent = 0
+                eof_clean = False
+                start_time = time.monotonic()
+                for chunk in resp.iter_content(chunk_size=4096):
+                    if not chunk:
+                        continue
+                    try:
+                        self.wfile.write(chunk)
+                        total_sent += len(chunk)
+                        if cache_file:
+                            cache_file.write(chunk)
+                        self._throttle_stream(start_time, total_sent)
+                    except ConnectionError:
+                        print("[Direct Proxy] ESP32 đã ngắt kết nối (dừng phát bài hoặc chuyển bài).")
+                        break
+                else:
+                    eof_clean = True
+
+                if cache_file:
+                    cache_file.close()
+                    if eof_clean and total_sent > 100 * 1024:
+                        os.replace(cache_tmp, cache_path)
+                        print(f"[Cache] Đã lưu trọn vẹn bài hát vào music/: {safe_title}.mp3 ({total_sent} bytes)")
+                    else:
+                        try:
+                            os.remove(cache_tmp)
+                        except Exception:
+                            pass
+
+                print(f"[Direct Proxy] Hoàn tất truyền {total_sent} bytes cho ESP32.")
+            else:
+                print(f"[Direct Proxy] Máy chủ upstream trả về status {status_code}")
+                self.send_error(status_code, f"Upstream error {status_code}")
+        except Exception as e:
+            print(f"[Direct Proxy] Lỗi streaming: {e}")
+
+    def serve_file(self, file_path, content_type="application/octet-stream"):
+        """Phục vụ file tĩnh kèm hỗ trợ Range Header (cho MP3 streaming)"""
+        if not os.path.exists(file_path):
+            self.send_error(404, "File Not Found")
+            return
+
+        file_size = os.path.getsize(file_path)
+        range_header = self.headers.get('Range')
+
+        start = 0
+        end = file_size - 1
+
+        if range_header:
+            m = re.search(r'bytes=(\d+)-(\d*)', range_header)
+            if m:
+                start = int(m.group(1))
+                if m.group(2):
+                    end = int(m.group(2))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        else:
+            self.send_response(200)
+
+        length = end - start + 1
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+        try:
+            with open(file_path, 'rb') as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    read_size = min(remaining, 8192)
+                    data = f.read(read_size)
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    remaining -= len(data)
+        except ConnectionError:
+            pass
+
+    def send_json(self, data, status_code=200):
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_dashboard(self):
+        local_ip = get_local_ip()
+        songs = [f for f in os.listdir(MUSIC_DIR) if f.lower().endswith(LOCAL_AUDIO_EXTENSIONS)]
+        ffmpeg_ready = bool(get_ffmpeg_bin())
+        cfg_json = json.dumps(SERVER_CONFIG, ensure_ascii=False)
+        upstream_display = SERVER_CONFIG.get("online_server_url") or "(Chưa cài - dùng nguồn miễn phí tích hợp)"
+        priority_display = "Ưu tiên Online trước → Fallback Local" if SERVER_CONFIG.get("search_priority") != "local_first" else "Ưu tiên Local trước → Fallback Online"
+        cache_enabled = bool(SERVER_CONFIG.get("enable_cache", False))
+
+        html = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>XiaoZhi Dedicated Music Server</title>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }}
+        .container {{ max-width: 820px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 24px; box-shadow: 0 4px 20px rgba(0,0,0,0.5); }}
+        h1 {{ color: #38bdf8; margin-top: 0; }}
+        .status-badge {{ display: inline-block; padding: 6px 14px; background: #22c55e; color: #000; font-weight: bold; border-radius: 20px; font-size: 14px; }}
+        .info-card {{ background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 16px; margin: 16px 0; }}
+        code {{ background: #334155; padding: 3px 6px; border-radius: 4px; color: #38bdf8; font-size: 14px; }}
+        ul {{ padding-left: 20px; }}
+        li {{ margin-bottom: 6px; }}
+        .feature-tag {{ display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 4px; margin-left: 8px; font-weight: bold; }}
+        .tag-active {{ background: #0284c7; color: white; }}
+        .tag-inactive {{ background: #64748b; color: #cbd5e1; }}
+        input[type=text], select {{ padding: 10px; width: 65%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; }}
+        button {{ padding: 10px 18px; border-radius: 6px; border: none; background: #38bdf8; color: #000; font-weight: bold; cursor: pointer; }}
+        button:hover {{ background: #7dd3fc; }}
+        #testResult, #cfgStatus {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🎵 XiaoZhi Dedicated Music Server (Online + Local)</h1>
+        <p><span class="status-badge">● ĐANG HOẠT ĐỘNG</span> Port: <code>{PORT}</code> | Chế độ: <code>{priority_display}</code></p>
+        
+        <div class="info-card">
+            <h3>📡 Địa chỉ cấu hình cho ESP32 XiaoZhi:</h3>
+            <p>Server trực tuyến trên ESP32 (tùy chọn): <code>self.music.set_online_server("https://...")</code></p>
+            <p>Server máy tính LAN / Dự phòng: <code>self.music.set_server("http://{local_ip}:{PORT}")</code></p>
+        </div>
+
+        <div class="info-card">
+            <h3>🌐 Cấu hình nguồn Trực tuyến, Cache &amp; Thứ tự ưu tiên:</h3>
+            <label>Upstream Online Music Server (/stream_pcm bên ngoài - tùy chọn):</label><br>
+            <input type="text" id="onlineUrlInput" placeholder="https://your-music-server.onrender.com (bỏ trống nếu dùng nguồn miễn phí tích hợp)">
+            <br>
+            <label>Thứ tự tìm bài hát:</label><br>
+            <select id="prioritySelect">
+                <option value="online_first">Ưu tiên Online trước → Fallback Local</option>
+                <option value="local_first">Ưu tiên Local trước → Fallback Online</option>
+            </select>
+            <br>
+            <label style="display:inline-flex;align-items:center;gap:8px;margin:6px 0 10px 0;cursor:pointer;">
+                <input type="checkbox" id="enableCacheCheck">
+                <span>Lưu cache file nhạc &amp; lyrics xuống ổ đĩa (tắt để tránh đầy bộ nhớ)</span>
+            </label>
+            <br>
+            <button onclick="saveConfig()">Lưu cấu hình</button>
+            <div id="cfgStatus">Upstream hiện tại: {upstream_display} | Auto-Cache: {'BẬT' if cache_enabled else 'TẮT (Stream thẳng)'}</div>
+        </div>
+
+        <div class="info-card">
+            <h3>⚙️ Trạng thái dịch vụ nguồn nhạc:</h3>
+            <ul>
+                <li>SoundCloud Miễn phí (yt-dlp + FFmpeg MP3):
+                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
+                </li>
+                <li>YouTube / YouTube Music (yt-dlp + FFmpeg + DNS Patch):
+                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
+                </li>
+                <li>Zing MP3 (bài miễn phí không VIP qua yt-dlp):
+                    <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'CHƯA CÀI'}</span>
+                </li>
+                <li>Lời bài hát đồng bộ LRCLib (https://lrclib.net):
+                    <span class="feature-tag {'tag-active' if REQUESTS_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if REQUESTS_AVAILABLE else 'CHƯA CÀI'}</span>
+                </li>
+                <li>Auto-Cache MP3/LRC xuống đĩa:
+                    <span class="feature-tag {'tag-active' if cache_enabled else 'tag-inactive'}">{'BẬT' if cache_enabled else 'TẮT (Stream thẳng - không tràn đĩa)'}</span>
+                </li>
+                <li>Kho nhạc cục bộ (Local Fallback):
+                    <span class="feature-tag tag-active">{len(songs)} bài hát</span>
+                    (Thư mục: <code>{MUSIC_DIR}</code>)
+                </li>
+                <li>Bộ chuyển đổi âm thanh FFmpeg:
+                    <span class="feature-tag {'tag-active' if ffmpeg_ready else 'tag-inactive'}">{'SẴN SÀNG' if ffmpeg_ready else 'CHƯA TÌM THẤY (Chạy start_server.bat)'}</span>
+                </li>
+            </ul>
+        </div>
+
+        <div class="info-card">
+            <h3>🔍 Thử nghiệm tìm kiếm bài hát:</h3>
+            <input type="text" id="songInput" placeholder="Nhập tên bài hát (VD: Cắt Đôi Nỗi Sầu, Tuyết trên phố)...">
+            <button onclick="testSearch()">Tìm kiếm</button>
+            <div id="testResult">Kết quả kiểm tra API sẽ hiển thị ở đây...</div>
+        </div>
+
+        <div class="info-card">
+            <h3>📁 Danh sách bài hát trong thư mục Local ({len(songs)} bài):</h3>
+            {'<ul>' + ''.join(f'<li>{s}</li>' for s in songs) + '</ul>' if songs else '<p><i>Chưa có bài hát nào trong thư mục <code>music/</code>. Bạn có thể copy các file .mp3/.m4a/.wav yêu thích vào đây để dự phòng offline!</i></p>'}
+        </div>
+    </div>
+
+    <script>
+        const initCfg = {cfg_json};
+        document.getElementById('onlineUrlInput').value = initCfg.online_server_url || '';
+        document.getElementById('prioritySelect').value = initCfg.search_priority || 'online_first';
+        document.getElementById('enableCacheCheck').checked = Boolean(initCfg.enable_cache);
+
+        function saveConfig() {{
+            const online_server_url = document.getElementById('onlineUrlInput').value.trim();
+            const search_priority = document.getElementById('prioritySelect').value;
+            const enable_cache = document.getElementById('enableCacheCheck').checked;
+            const cfgDiv = document.getElementById('cfgStatus');
+            cfgDiv.innerText = 'Đang lưu cấu hình...';
+            fetch('/config', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ online_server_url, search_priority, enable_cache }})
+            }})
+                .then(r => r.json())
+                .then(data => {{
+                    cfgDiv.innerText = 'Đã lưu: ' + JSON.stringify(data.config, null, 2);
+                }})
+                .catch(err => {{
+                    cfgDiv.innerText = 'Lỗi lưu cấu hình: ' + err;
+                }});
+        }}
+
+        function testSearch() {{
+            const song = document.getElementById('songInput').value;
+            if (!song) return;
+            const resDiv = document.getElementById('testResult');
+            resDiv.innerText = 'Đang tìm kiếm...';
+            fetch('/stream_pcm?song=' + encodeURIComponent(song))
+                .then(r => r.json())
+                .then(data => {{
+                    resDiv.innerText = JSON.stringify(data, null, 2);
+                }})
+                .catch(err => {{
+                    resDiv.innerText = 'Lỗi kết nối: ' + err;
+                }});
+        }}
+    </script>
+</body>
+</html>"""
+        body = html.encode('utf-8')
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main():
+    local_ip = get_local_ip()
+    print("=" * 65)
+    print("   XIAOZHI DEDICATED MUSIC SERVER (ONLINE + LOCAL FALLBACK)")
+    print("=" * 65)
+    print(f"[*] Server đang chạy tại : http://{local_ip}:{PORT}")
+    print(f"[*] Thư mục nhạc Local   : {MUSIC_DIR}")
+    print(f"[*] Thứ tự ưu tiên tìm   : {SERVER_CONFIG.get('search_priority')}")
+    print(f"[*] Auto-Cache xuống đĩa : {'BẬT' if SERVER_CONFIG.get('enable_cache') else 'TẮT (Stream trực tiếp)'}")
+    print(f"[*] Upstream Online URL  : {SERVER_CONFIG.get('online_server_url') or '(không dùng)'}")
+    print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp)' if YTDLP_AVAILABLE else 'TẮT'}")
+    print(f"[*] Zing MP3 (non-VIP)   : {'BẬT (yt-dlp + ac.mp3.zing.vn)' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'TẮT'}")
+    print(f"[*] Lyrics LRCLib        : {'BẬT (lrclib.net)' if REQUESTS_AVAILABLE else 'TẮT'}")
+    ffmpeg_bin = get_ffmpeg_bin()
+    print(f"[*] FFmpeg Transcoder    : {'SẴN SÀNG (' + ffmpeg_bin + ')' if ffmpeg_bin else 'CHƯA CÓ (cần chạy start_server.bat)'}")
+    print("-" * 65)
+    print(f"[*] CÂU LỆNH CÀI ĐẶT TRÊN ESP32:")
+    print(f"    self.music.set_server(\"http://{local_ip}:{PORT}\")")
+    print("=" * 65)
+    print("[*] Sẵn sàng phục vụ yêu cầu từ ESP32... Nhấn Ctrl+C để dừng.")
+
+    server = ThreadingHTTPServer(('0.0.0.0', PORT), MusicServerHandler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[*] Đang dừng Music Server...")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
