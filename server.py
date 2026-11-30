@@ -672,14 +672,15 @@ def search_soundcloud(query, artist=""):
     return None, None, None, None
 
 
+_YT_BOT_BLOCKED_UNTIL = 0.0
+
+
 def search_youtube(query, artist=""):
-    """Tìm kiếm và lấy URL audio stream từ YouTube sử dụng yt-dlp"""
+    """Tìm kiếm và lấy URL audio stream từ YouTube sử dụng yt-dlp (tự bỏ qua nếu IP cloud bị chặn bot)"""
+    global _YT_BOT_BLOCKED_UNTIL
     if not YTDLP_AVAILABLE:
         print("[YouTube] yt-dlp chưa được cài đặt.")
         return None, None, None, None
-
-    search_query = f"{query} {artist}".strip()
-    print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
 
     ydl_opts = apply_ydl_cookies({
         'format': 'bestaudio/best',
@@ -689,8 +690,15 @@ def search_youtube(query, artist=""):
         'logger': _QuietYdlLogger(),
         'default_search': 'ytsearch1',
         'extract_flat': False,
-        'socket_timeout': 12,
+        'socket_timeout': 10,
     })
+
+    if "cookiefile" not in ydl_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
+        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị yêu cầu xác minh bot), chuyển nhanh sang SoundCloud...")
+        return None, None, None, None
+
+    search_query = f"{query} {artist}".strip()
+    print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -704,7 +712,12 @@ def search_youtube(query, artist=""):
                 print(f"[YouTube] Tìm thấy bài hát: {title}")
                 return audio_url, title, safe_title, uploader
     except Exception as e:
-        print(f"[YouTube] Lỗi tìm kiếm yt-dlp: {e}")
+        err_msg = str(e)
+        if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
+            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
+            print("[YouTube] IP bị YouTube yêu cầu xác minh bot -> tạm bỏ qua YouTube 30 phút để tránh timeout ESP32.")
+        else:
+            print(f"[YouTube] Lỗi tìm kiếm yt-dlp: {err_msg}")
 
     return None, None, None, None
 
@@ -1247,12 +1260,15 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
     def send_json(self, data, status_code=200):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            print("[Server] Client đã đóng kết nối trước khi nhận phản hồi JSON.")
 
     def send_dashboard(self):
         local_ip = get_local_ip()
