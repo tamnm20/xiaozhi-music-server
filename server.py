@@ -6,16 +6,23 @@ Hỗ trợ chế độ kết hợp Online-first -> Fallback Local & Tìm bản c
   1. Tìm kiếm 2 vòng thông minh:
      - Vòng 1: Quét toàn bộ các nguồn Online theo thứ tự ưu tiên để tìm BẢN CHUẨN (gốc)
      - Vòng 2: Nếu không nguồn nào có bản chuẩn mới fallback sang bản Remix / Cover / Acoustic
-  2. Cho phép sắp xếp thứ tự ưu tiên & bật/tắt từng nguồn Online trực tiếp trên Web Dashboard
-  3. Hỗ trợ Upstream Online Server, Zing MP3 (non-VIP), SoundCloud (lọc bỏ DRM Go+), YouTube (Cookies Env)
-  4. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
-  5. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache RAM/đĩa
-  6. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
+  2. Đa nguồn nhạc trực tuyến miễn phí không cần cookie:
+     - Upstream Online Server (/stream_pcm bên ngoài nếu cấu hình)
+     - JioSaavn (Nhạc Quốc tế / US-UK bản chuẩn, giải mã DES-ECB thuần Python)
+     - Zing MP3 (Nhạc Việt miễn phí không VIP qua ac.mp3.zing.vn + yt-dlp)
+     - Nhạc Của Tui - NCT (Nhạc Việt & Quốc tế qua yt-dlp + XML fallback)
+     - SoundCloud (Miễn phí, tự lọc bỏ bản DRM Go+)
+     - YouTube / YouTube Music (yt-dlp trực tiếp với android_vr/tv hoặc Cookies tùy chọn)
+  3. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
+  4. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache RAM/đĩa
+  5. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
 """
 
 import os
 import sys
 import json
+import base64
+import html as html_lib
 import socket
 import urllib.parse
 import urllib.request
@@ -165,7 +172,7 @@ MUSIC_DIR = os.path.join(BASE_DIR, "music")
 LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
-ALL_ONLINE_SOURCES = ["upstream", "zingmp3", "soundcloud", "youtube"]
+ALL_ONLINE_SOURCES = ["upstream", "jiosaavn", "zingmp3", "nct", "soundcloud", "youtube"]
 
 os.makedirs(MUSIC_DIR, exist_ok=True)
 os.makedirs(LYRICS_DIR, exist_ok=True)
@@ -220,7 +227,7 @@ _FFMPEG_READRATE_CAPABLE = None
 
 
 def remember_stream_headers(url, headers):
-    """Lưu User-Agent / HTTP headers từ yt-dlp để FFmpeg dùng khi tải googlevideo.com"""
+    """Lưu User-Agent / HTTP headers từ yt-dlp để FFmpeg dùng khi tải stream"""
     if not url or not isinstance(headers, dict) or not headers:
         return
     clean_hdrs = {str(k): str(v) for k, v in headers.items() if k and v}
@@ -301,8 +308,21 @@ def get_ffmpeg_readrate_args(ffmpeg_bin):
     return []
 
 
+# -------------------------------------------------------------
+# 2B. Quản lý YouTube Cookies (Hỗ trợ cả Netscape lẫn Cookie Header, nạp qua Env / File / Web UI)
+# -------------------------------------------------------------
+_YT_AUTH_COOKIE_NAMES = {"LOGIN_INFO", "SID", "SAPISID", "__Secure-3PSID", "__Secure-1PSID"}
+_RUNTIME_YT_COOKIES_FILE = os.path.join(tempfile.gettempdir(), "xiaozhi_yt_cookies.txt")
+
+
 def _normalize_cookies_to_netscape(raw_str):
-    """Chuyển đổi chuỗi Cookie header thô (k1=v1; k2=v2) sang chuẩn Netscape 7 cột nếu cần"""
+    """
+    Chuẩn hóa chuỗi cookie sang định dạng Netscape 7 cột chuẩn của yt-dlp:
+      - Nếu đã là Netscape (có dấu Tab >= 6 cột): giữ nguyên
+      - Nếu là chuỗi Cookie header thô từ trình duyệt (k1=v1; k2=v2): tự chuyển đổi
+    """
+    if not raw_str or not raw_str.strip():
+        return ""
     has_netscape_tabs = any(
         not ln.strip().startswith("#") and ln.count("\t") >= 6
         for ln in raw_str.splitlines() if ln.strip()
@@ -313,6 +333,7 @@ def _normalize_cookies_to_netscape(raw_str):
     joined = "; ".join(ln.strip() for ln in raw_str.splitlines() if ln.strip())
     if joined.lower().startswith("cookie:"):
         joined = joined[7:].strip()
+
     lines = ["# Netscape HTTP Cookie File"]
     for part in joined.split(";"):
         part = part.strip()
@@ -325,23 +346,83 @@ def _normalize_cookies_to_netscape(raw_str):
     return "\n".join(lines) + "\n"
 
 
-def apply_ydl_cookies(ydl_opts):
-    """Nạp và kiểm tra cookies YouTube từ biến môi trường YTDLP_COOKIES_DATA hoặc file cookies.txt"""
-    cookies_data = os.environ.get("YTDLP_COOKIES_DATA", "").strip()
-    if cookies_data:
-        tmp_cookies = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+def _inspect_cookie_file(file_path):
+    """Kiểm tra file cookie Netscape có hợp lệ và có chứa token đăng nhập Google/YouTube không"""
+    try:
+        cj = http.cookiejar.MozillaCookieJar(file_path)
+        cj.load(ignore_discard=True, ignore_expires=True)
+        names = {c.name for c in cj}
+        if not names:
+            return False, False, 0
+        has_auth = bool(names & _YT_AUTH_COOKIE_NAMES)
+        return True, has_auth, len(names)
+    except Exception:
+        return False, False, 0
+
+
+def save_youtube_cookies(raw_cookies_text):
+    """
+    Lưu cookie YouTube từ Web Dashboard vào file tạm hệ thống (không ghi vào server_config.json)
+    và reset bộ đếm tạm nghỉ YouTube ngay lập tức.
+    """
+    global _YT_BOT_BLOCKED_UNTIL
+    netscape_txt = _normalize_cookies_to_netscape(raw_cookies_text)
+    if not netscape_txt:
+        return False, "Nội dung cookie trống."
+    try:
+        with open(_RUNTIME_YT_COOKIES_FILE, "w", encoding="utf-8") as f:
+            f.write(netscape_txt)
+        valid, has_auth, count = _inspect_cookie_file(_RUNTIME_YT_COOKIES_FILE)
+        if not valid:
+            try:
+                os.remove(_RUNTIME_YT_COOKIES_FILE)
+            except Exception:
+                pass
+            return False, "Định dạng cookie không hợp lệ (cần Netscape cookies.txt hoặc chuỗi Cookie header)."
+        _YT_BOT_BLOCKED_UNTIL = 0.0
+        auth_note = "có token đăng nhập đầy đủ" if has_auth else "chỉ có cookie khách (nên xuất bằng Get cookies.txt LOCALLY sau khi đăng nhập)"
+        return True, f"Đã nạp {count} cookie ({auth_note})."
+    except Exception as e:
+        return False, f"Lỗi lưu cookie: {e}"
+
+
+def clear_youtube_cookies():
+    """Xóa cookie tạm đã nạp qua Web Dashboard"""
+    global _YT_BOT_BLOCKED_UNTIL
+    _YT_BOT_BLOCKED_UNTIL = 0.0
+    if os.path.exists(_RUNTIME_YT_COOKIES_FILE):
         try:
-            netscape_content = _normalize_cookies_to_netscape(cookies_data)
-            with open(tmp_cookies, "w", encoding="utf-8") as f:
-                f.write(netscape_content)
-            cj = http.cookiejar.MozillaCookieJar(tmp_cookies)
-            cj.load(ignore_discard=True, ignore_expires=True)
-            if len(cj) > 0:
-                ydl_opts["cookiefile"] = tmp_cookies
-                return ydl_opts
-            print("[Cookies] Cảnh báo: YTDLP_COOKIES_DATA không chứa cookie hợp lệ nào.")
-        except Exception as e:
-            print(f"[Cookies] Lỗi nạp YTDLP_COOKIES_DATA: {e}")
+            os.remove(_RUNTIME_YT_COOKIES_FILE)
+        except Exception:
+            pass
+
+
+def get_youtube_cookie_status():
+    """
+    Trả về (cookie_file_path_or_None, status_label, has_auth_tokens) theo thứ tự ưu tiên:
+      1. Cookie nạp trực tiếp trên Web Dashboard (_RUNTIME_YT_COOKIES_FILE)
+      2. Biến môi trường YTDLP_COOKIES_DATA (dùng trên Render/Docker)
+      3. File cục bộ qua YTDLP_COOKIES_FILE hoặc ./cookies.txt
+    """
+    if os.path.isfile(_RUNTIME_YT_COOKIES_FILE):
+        valid, has_auth, count = _inspect_cookie_file(_RUNTIME_YT_COOKIES_FILE)
+        if valid:
+            tag = "Web UI - Đầy đủ Auth" if has_auth else "Web UI - Chỉ Cookie khách"
+            return _RUNTIME_YT_COOKIES_FILE, f"{tag} ({count} mục)", has_auth
+
+    env_data = os.environ.get("YTDLP_COOKIES_DATA", "").strip()
+    if env_data:
+        env_tmp = os.path.join(tempfile.gettempdir(), "xiaozhi_env_yt_cookies.txt")
+        try:
+            netscape_txt = _normalize_cookies_to_netscape(env_data)
+            with open(env_tmp, "w", encoding="utf-8") as f:
+                f.write(netscape_txt)
+            valid, has_auth, count = _inspect_cookie_file(env_tmp)
+            if valid:
+                tag = "Env - Đầy đủ Auth" if has_auth else "Env - Chỉ Cookie khách"
+                return env_tmp, f"{tag} ({count} mục)", has_auth
+        except Exception:
+            pass
 
     cookies_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if not cookies_path:
@@ -349,7 +430,19 @@ def apply_ydl_cookies(ydl_opts):
         if os.path.isfile(default_cookies):
             cookies_path = default_cookies
     if cookies_path and os.path.isfile(cookies_path):
-        ydl_opts["cookiefile"] = cookies_path
+        valid, has_auth, count = _inspect_cookie_file(cookies_path)
+        if valid:
+            tag = "File - Đầy đủ Auth" if has_auth else "File - Chỉ Cookie khách"
+            return cookies_path, f"{tag} ({count} mục)", has_auth
+
+    return None, "", False
+
+
+def apply_ydl_cookies(ydl_opts):
+    """Nạp cookiefile vào ydl_opts nếu có cấu hình"""
+    cookie_path, _, _ = get_youtube_cookie_status()
+    if cookie_path:
+        ydl_opts["cookiefile"] = cookie_path
     return ydl_opts
 
 
@@ -505,7 +598,6 @@ def is_derivative_version(query_song, query_artist, candidate_title):
         if phrase in cand_norm and phrase not in req_norm:
             return True
 
-    # Nhận diện tag "(Live)" hoặc "[Live]" hoặc "- Live" mà không bắt nhầm từ tiếng Anh như "Live Your Life"
     if re.search(r'(?:[\(\[\-\|]\s*live\b|\blive\s*(?:at|in|from|on|performance|concert)\b)', cand_norm):
         if not re.search(r'\blive\b', req_norm):
             return True
@@ -540,7 +632,6 @@ def search_local_music(song_name, artist_name=""):
 
         if score > 0:
             is_deriv = is_derivative_version(song_name, artist_name, stem)
-            # Ưu tiên bản chuẩn (+20 điểm) trước bản remix/cover
             if not is_deriv:
                 score += 20
             candidates.append((score, f))
@@ -626,7 +717,7 @@ def fetch_online_lyrics(song_name, artist_name="", cache_key="", base_url=""):
     if not REQUESTS_AVAILABLE or not song_name:
         return ""
 
-    generic_artists = {"", "local library", "online v-pop", "youtube", "soundcloud", "zing mp3"}
+    generic_artists = {"", "local library", "online v-pop", "youtube", "soundcloud", "zing mp3", "jiosaavn", "nhaccuatui", "nct"}
     clean_artist = "" if artist_name.lower() in generic_artists else artist_name.strip()
     queries = []
     if clean_artist:
@@ -734,7 +825,210 @@ def search_upstream_server(song, artist="", source="auto"):
 
 
 # -------------------------------------------------------------
-# 6. Tìm kiếm Nhạc Online Miễn Phí (Tách riêng bản chuẩn & bản remix/cover)
+# 6A. Giải mã DES-ECB thuần Python & Tìm kiếm JioSaavn (Nhạc Quốc tế bản chuẩn)
+# -------------------------------------------------------------
+_DES_IP = (
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+)
+_DES_FP = (
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+)
+_DES_E = (
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
+    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+)
+_DES_P = (
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+)
+_DES_PC1 = (
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+)
+_DES_PC2 = (
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+)
+_DES_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
+_DES_SBOX = (
+    ((14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7), (0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8),
+     (4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0), (15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13)),
+    ((15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10), (3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5),
+     (0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15), (13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9)),
+    ((10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8), (13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1),
+     (13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7), (1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12)),
+    ((7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15), (13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9),
+     (10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4), (3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14)),
+    ((2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9), (14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6),
+     (4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14), (11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3)),
+    ((12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11), (10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8),
+     (9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6), (4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13)),
+    ((4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1), (13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6),
+     (1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2), (6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12)),
+    ((13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7), (1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2),
+     (7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8), (2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11)),
+)
+
+
+def _des_permute(val, table, in_bits):
+    res = 0
+    for pos in table:
+        res = (res << 1) | ((val >> (in_bits - pos)) & 1)
+    return res
+
+
+def _des_subkeys(key_bytes):
+    k64 = int.from_bytes(key_bytes[:8], "big")
+    k56 = _des_permute(k64, _DES_PC1, 64)
+    c = (k56 >> 28) & 0x0FFFFFFF
+    d = k56 & 0x0FFFFFFF
+    subkeys = []
+    for s in _DES_SHIFTS:
+        c = ((c << s) | (c >> (28 - s))) & 0x0FFFFFFF
+        d = ((d << s) | (d >> (28 - s))) & 0x0FFFFFFF
+        subkeys.append(_des_permute((c << 28) | d, _DES_PC2, 56))
+    return subkeys
+
+
+def _des_decrypt_block(block8, rev_subkeys):
+    b64 = int.from_bytes(block8, "big")
+    perm = _des_permute(b64, _DES_IP, 64)
+    l = (perm >> 32) & 0xFFFFFFFF
+    r = perm & 0xFFFFFFFF
+    for sk in rev_subkeys:
+        exp_r = _des_permute(r, _DES_E, 32) ^ sk
+        s_out = 0
+        for i in range(8):
+            chunk = (exp_r >> (42 - i * 6)) & 0x3F
+            row = ((chunk >> 4) & 2) | (chunk & 1)
+            col = (chunk >> 1) & 0x0F
+            s_out = (s_out << 4) | _DES_SBOX[i][row][col]
+        f_val = _des_permute(s_out, _DES_P, 32)
+        l, r = r, l ^ f_val
+    pre_out = (r << 32) | l
+    return _des_permute(pre_out, _DES_FP, 64).to_bytes(8, "big")
+
+
+def _decrypt_jiosaavn_url(encrypted_media_url, is_320kbps=False):
+    """Giải mã encrypted_media_url của JioSaavn bằng DES-ECB key '38346591'"""
+    if not encrypted_media_url:
+        return ""
+    try:
+        cipher = base64.b64decode(encrypted_media_url.strip())
+        if len(cipher) == 0 or len(cipher) % 8 != 0:
+            return ""
+        rev_sk = list(reversed(_des_subkeys(b"38346591")))
+        plain = b"".join(_des_decrypt_block(cipher[i:i + 8], rev_sk) for i in range(0, len(cipher), 8))
+        pad = plain[-1]
+        if 1 <= pad <= 8 and plain[-pad:] == bytes([pad] * pad):
+            plain = plain[:-pad]
+        url = plain.decode("utf-8", errors="ignore").strip()
+        if not url.startswith(("http://", "https://")):
+            return ""
+        target_suffix = "_320.mp4" if is_320kbps else "_160.mp4"
+        url = url.replace("_96.mp4", target_suffix)
+        return url
+    except Exception:
+        return ""
+
+
+def search_jiosaavn_split(query, artist=""):
+    """
+    Tìm kiếm bài hát trên JioSaavn API công khai (rất mạnh với nhạc Quốc tế / US-UK bản chuẩn)
+    và tách kết quả thành (standard_result, derivative_result).
+    """
+    if not REQUESTS_AVAILABLE:
+        return None, None
+
+    search_query = f"{query} {artist}".strip()
+    print(f"[JioSaavn] Đang tìm kiếm trên JioSaavn: '{search_query}'...")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.jiosaavn.com/",
+    }
+    api_url = (
+        "https://www.jiosaavn.com/api.php?__call=search.getResults"
+        "&_format=json&_marker=0&api_version=4&ctx=web6dot0&p=1&n=8"
+        f"&q={urllib.parse.quote(search_query)}"
+    )
+
+    standard_entries = []
+    derivative_entries = []
+
+    try:
+        resp = requests.get(api_url, headers=headers, timeout=6)
+        if resp.status_code != 200:
+            return None, None
+        data = resp.json() or {}
+        results = data.get("results") or []
+
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            more = item.get("more_info") or {}
+            enc_url = (more.get("encrypted_media_url") or item.get("encrypted_media_url") or "").strip()
+            if not enc_url:
+                continue
+            is_320 = str(more.get("320kbps") or item.get("320kbps") or "").lower() == "true"
+            media_url = _decrypt_jiosaavn_url(enc_url, is_320kbps=is_320)
+            if not media_url:
+                continue
+
+            raw_title = html_lib.unescape(str(item.get("title") or item.get("song") or query)).strip()
+            artist_map = more.get("artistMap") or {}
+            primary_artists = artist_map.get("primary_artists") or []
+            if primary_artists and isinstance(primary_artists, list):
+                singer = ", ".join(
+                    html_lib.unescape(str(a.get("name", ""))).strip()
+                    for a in primary_artists if isinstance(a, dict) and a.get("name")
+                )
+            else:
+                singer = html_lib.unescape(str(item.get("subtitle") or more.get("singers") or artist or "JioSaavn")).strip()
+                if " - " in singer:
+                    singer = singer.split(" - ")[0].strip()
+
+            try:
+                dur = int(float(more.get("duration") or item.get("duration") or 0))
+            except (TypeError, ValueError):
+                dur = 0
+
+            entry = {
+                "audio_url": media_url,
+                "title": raw_title,
+                "safe_title": sanitize_filename(f"{raw_title} - {singer}" if singer else raw_title),
+                "artist": singer or artist or "JioSaavn",
+                "duration": dur,
+            }
+            if is_derivative_version(query, artist, raw_title):
+                derivative_entries.append(entry)
+            else:
+                standard_entries.append(entry)
+    except Exception as e:
+        print(f"[JioSaavn] Lỗi tìm kiếm: {e}")
+
+    std_res = _pick_best_entry(standard_entries, query)
+    deriv_res = _pick_best_entry(derivative_entries, query)
+
+    if std_res:
+        remember_stream_headers(std_res["audio_url"], {"User-Agent": headers["User-Agent"]})
+        print(f"[JioSaavn] Tìm thấy bản chuẩn: {std_res['title']} ({std_res['artist']})")
+    elif deriv_res:
+        remember_stream_headers(deriv_res["audio_url"], {"User-Agent": headers["User-Agent"]})
+        print(f"[JioSaavn] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+
+    return std_res, deriv_res
+
+
+# -------------------------------------------------------------
+# 6B. Tìm kiếm Nhạc Online Miễn Phí (Zing MP3, Nhạc Của Tui, SoundCloud, YouTube)
 # -------------------------------------------------------------
 def search_zing_candidates(query, artist=""):
     """Lấy danh sách gợi ý bài hát từ Zing MP3 và phân tách thành (bản_chuẩn, bản_remix_cover)"""
@@ -801,6 +1095,158 @@ def resolve_zing_song_list(song_list, query, artist=""):
                 }
         except Exception:
             print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử bài kế tiếp...")
+    return None
+
+
+def _parse_nct_search_html(page_html, query, artist=""):
+    """Trích xuất danh sách bài hát từ HTML tìm kiếm Nhạc Của Tui (NCT)"""
+    standard_list = []
+    derivative_list = []
+    seen_urls = set()
+
+    # Khớp thẻ <a href="https://www.nhaccuatui.com/bai-hat/ten-bai-hat.key.html" title="Tên bài hát - Ca sĩ">
+    pattern = re.compile(
+        r'<a[^>]+href=["\'](https?://(?:www\.|m\.)?nhaccuatui\.com/bai-hat/[^"\']+\.html)["\'][^>]*>(.*?)</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(page_html or ""):
+        raw_url = m.group(1).replace("://m.nhaccuatui.com/", "://www.nhaccuatui.com/")
+        if raw_url in seen_urls:
+            continue
+        inner = re.sub(r'<[^>]+>', ' ', m.group(2))
+        inner = html_lib.unescape(re.sub(r'\s+', ' ', inner)).strip()
+        if not inner or len(inner) < 2:
+            continue
+
+        title_attr_m = re.search(r'title=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
+        full_label = html_lib.unescape(title_attr_m.group(1)).strip() if title_attr_m else inner
+        if " - " in full_label:
+            song_title, song_artist = full_label.split(" - ", 1)
+        else:
+            song_title, song_artist = inner, artist or "NhacCuaTui"
+
+        song_title = song_title.strip()
+        song_artist = song_artist.strip() or artist or "NhacCuaTui"
+        if not is_title_match(query, song_title):
+            continue
+
+        seen_urls.add(raw_url)
+        item = {
+            "url": raw_url,
+            "name": song_title,
+            "artist": song_artist,
+        }
+        if is_derivative_version(query, artist, song_title):
+            derivative_list.append(item)
+        else:
+            standard_list.append(item)
+
+    return standard_list, derivative_list
+
+
+def search_nct_candidates(query, artist=""):
+    """Tìm danh sách bài hát trên Nhạc Của Tui (NCT) và phân tách (bản_chuẩn, bản_remix_cover)"""
+    if not REQUESTS_AVAILABLE:
+        return [], []
+
+    search_query = f"{query} {artist}".strip()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Referer": "https://www.nhaccuatui.com/",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+    }
+    search_urls = [
+        f"https://www.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(search_query)}",
+        f"https://m.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(search_query)}",
+    ]
+    for s_url in search_urls:
+        try:
+            resp = requests.get(s_url, headers=headers, timeout=5)
+            if resp.status_code == 200 and resp.text:
+                std_list, deriv_list = _parse_nct_search_html(resp.text, query, artist)
+                if std_list or deriv_list:
+                    return std_list, deriv_list
+        except Exception as e:
+            print(f"[NCT] Lỗi tìm kiếm ({s_url}): {e}")
+    return [], []
+
+
+def _extract_nct_direct_xml(song_url, headers):
+    """Dự phòng trích xuất link MP3 từ xmlURL trong trang bài hát Nhạc Của Tui"""
+    try:
+        page_resp = requests.get(song_url, headers=headers, timeout=6)
+        if page_resp.status_code != 200:
+            return None
+        xml_m = re.search(r'player\.peConfig\.xmlURL\s*=\s*["\']([^"\']+)["\']', page_resp.text)
+        if not xml_m:
+            return None
+        xml_url = xml_m.group(1).strip()
+        xml_resp = requests.get(xml_url, headers=headers, timeout=6)
+        if xml_resp.status_code != 200:
+            return None
+        loc_m = re.search(r'<location>\s*(?:<!\[CDATA\[)?(https?://[^\]<\s]+)', xml_resp.text)
+        if loc_m:
+            return loc_m.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def resolve_nct_song_list(song_list, query, artist=""):
+    """Trích xuất luồng âm thanh từ danh sách ứng viên Nhạc Của Tui (yt-dlp + fallback xmlURL)"""
+    if not song_list:
+        return None
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Referer": "https://www.nhaccuatui.com/",
+    }
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'logger': _QuietYdlLogger(),
+        'socket_timeout': 8,
+    }
+
+    for song in song_list[:4]:
+        song_url = song.get("url")
+        song_title = song.get("name") or query
+        song_artist = song.get("artist") or artist or "NhacCuaTui"
+        if not song_url:
+            continue
+
+        print(f"[NCT] Kiểm tra bài hát: '{song_title}' - {song_artist}")
+        stream_url = None
+        ext = "mp3"
+
+        if YTDLP_AVAILABLE:
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(song_url, download=False)
+                if isinstance(info, dict) and info.get("url"):
+                    stream_url = info.get("url")
+                    ext = (info.get("ext") or "mp3").lower()
+            except Exception:
+                stream_url = None
+
+        if not stream_url and REQUESTS_AVAILABLE:
+            stream_url = _extract_nct_direct_xml(song_url, headers)
+            if stream_url:
+                ext = "mp3" if ".mp3" in stream_url.lower() else "m4a"
+
+        if stream_url:
+            remember_stream_headers(stream_url, headers)
+            print(f"[NCT] Lấy thành công stream ({ext}): '{song_title}'")
+            return {
+                "stream_url": stream_url,
+                "song_name": song_title,
+                "artist_name": song_artist,
+                "ext": ext,
+            }
+        print(f"[NCT] '{song_title}' yêu cầu VIP hoặc chưa có luồng miễn phí, thử bài kế tiếp...")
+
     return None
 
 
@@ -922,180 +1368,58 @@ def search_soundcloud_cover_fallback(query, artist=""):
     return None
 
 
-_PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
-    "https://pipedapi.moomoo.me",
-    "https://piped-api.garudalinux.org",
-]
-
-_INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://invidious.privacyredirect.com",
-    "https://yt.artemislena.eu",
-]
-
-
-def _resolve_single_yt_via_public_apis(vid, fallback_title="", fallback_uploader="YouTube"):
-    """
-    Lấy trực tiếp URL audio stream cho DUY NHẤT 1 videoId qua Piped / Invidious API công khai
-    (không cần cookie, không quét cả danh sách dài để tránh cộng dồn timeout).
-    """
-    if not REQUESTS_AVAILABLE or not vid:
-        return None
-
-    custom_piped = os.environ.get("PIPED_API_URL", "").strip().rstrip("/")
-    custom_inv = os.environ.get("INVIDIOUS_API_URL", "").strip().rstrip("/")
-    piped_list = ([custom_piped] if custom_piped else []) + _PIPED_INSTANCES
-    inv_list = ([custom_inv] if custom_inv else []) + _INVIDIOUS_INSTANCES
-
-    ua_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-    }
-
-    # 1. Thử Piped API cho 1 videoId
-    for base in piped_list[:4]:
-        try:
-            sr = requests.get(f"{base}/streams/{vid}", headers=ua_headers, timeout=3.0)
-            if sr.status_code != 200:
-                continue
-            sdata = sr.json() or {}
-            astreams = [
-                a for a in (sdata.get("audioStreams") or [])
-                if isinstance(a, dict) and a.get("url") and not a.get("videoOnly")
-            ]
-            if not astreams:
-                continue
-            astreams.sort(
-                key=lambda a: (1 if "mp4" in str(a.get("mimeType", "")) else 0, a.get("bitrate") or 0),
-                reverse=True,
-            )
-            stream_u = astreams[0]["url"]
-            remember_stream_headers(stream_u, {"User-Agent": ua_headers["User-Agent"]})
-            title = sdata.get("title") or fallback_title
-            uploader = sdata.get("uploader") or fallback_uploader
-            print(f"[YouTube/Piped] Lấy thành công stream: {title}")
-            return {
-                "audio_url": stream_u,
-                "title": title,
-                "safe_title": sanitize_filename(title),
-                "artist": uploader,
-            }
-        except Exception:
-            continue
-
-    # 2. Thử Invidious API cho 1 videoId
-    for base in inv_list[:4]:
-        try:
-            vr = requests.get(f"{base}/api/v1/videos/{vid}", headers=ua_headers, timeout=3.0)
-            if vr.status_code != 200:
-                continue
-            vdata = vr.json() or {}
-            afmts = [
-                f for f in (vdata.get("adaptiveFormats") or [])
-                if isinstance(f, dict) and str(f.get("type", "")).startswith("audio/") and f.get("url")
-            ]
-            if not afmts:
-                continue
-            afmts.sort(
-                key=lambda f: (1 if "audio/mp4" in str(f.get("type", "")) else 0, int(f.get("bitrate") or 0)),
-                reverse=True,
-            )
-            stream_u = afmts[0]["url"]
-            remember_stream_headers(stream_u, {"User-Agent": ua_headers["User-Agent"]})
-            title = vdata.get("title") or fallback_title
-            uploader = vdata.get("author") or fallback_uploader
-            print(f"[YouTube/Invidious] Lấy thành công stream: {title}")
-            return {
-                "audio_url": stream_u,
-                "title": title,
-                "safe_title": sanitize_filename(title),
-                "artist": uploader,
-            }
-        except Exception:
-            continue
-
-    print(f"[YouTube] Không lấy được luồng cho videoId={vid} từ Piped/Invidious -> chuyển sang nguồn kế tiếp.")
-    return None
-
-
-def _search_youtube_api_fallback(query, artist=""):
-    """Dự phòng tìm kiếm bằng Piped/Invidious nếu yt-dlp không lấy được danh sách videoId"""
-    if not REQUESTS_AVAILABLE:
-        return None, None
-
-    custom_piped = os.environ.get("PIPED_API_URL", "").strip().rstrip("/")
-    piped_list = ([custom_piped] if custom_piped else []) + _PIPED_INSTANCES
-    search_query = f"{query} {artist}".strip()
-    ua_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-    }
-
-    for base in piped_list[:3]:
-        try:
-            r = requests.get(
-                f"{base}/search",
-                params={"q": search_query, "filter": "music_songs"},
-                headers=ua_headers,
-                timeout=3.0,
-            )
-            if r.status_code != 200:
-                continue
-            items = (r.json() or {}).get("items") or []
-            std_first = None
-            deriv_first = None
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                url_part = it.get("url") or ""
-                if "/watch?v=" not in url_part:
-                    continue
-                vid = url_part.split("v=")[-1].split("&")[0]
-                title = it.get("title") or query
-                uploader = it.get("uploaderName") or artist or "YouTube"
-                if is_derivative_version(query, artist, title):
-                    if deriv_first is None:
-                        deriv_first = (vid, title, uploader)
-                else:
-                    std_first = (vid, title, uploader)
-                    break
-
-            if std_first:
-                res = _resolve_single_yt_via_public_apis(*std_first)
-                return (res, None) if res else (None, None)
-            if deriv_first:
-                res = _resolve_single_yt_via_public_apis(*deriv_first)
-                return (None, res) if res else (None, None)
-        except Exception:
-            continue
-    return None, None
+# -------------------------------------------------------------
+# 6C. Tìm kiếm YouTube trực tiếp qua yt-dlp (Hỗ trợ cả không cookie lẫn Cookies)
+# -------------------------------------------------------------
+_YT_BOT_BLOCKED_UNTIL = 0.0
 
 
 def search_youtube_split(query, artist=""):
     """
-    Tìm danh sách metadata nhẹ (extract_flat) trong ~0.5s, chọn ngay 1 bài chuẩn đầu tiên
-    (hoặc 1 bài remix/cover đầu tiên nếu không có bản chuẩn) và chuyển thẳng sang Piped/Invidious.
+    Tìm kiếm YouTube trực tiếp bằng yt-dlp theo 2 bước siêu nhẹ:
+      - Khi chưa nạp cookies: ưu tiên player_client ['android_vr', 'tv', 'web'] (chạy tốt trên IP gia đình/Windows)
+      - Khi đã nạp cookies (qua Web UI, YTDLP_COOKIES_DATA hoặc cookies.txt):
+        chuyển player_client sang ['web', 'tv'] để yt-dlp gửi kèm cookie xác thực chính xác.
     """
-    search_query = f"{query} {artist}".strip()
-
+    global _YT_BOT_BLOCKED_UNTIL
     if not YTDLP_AVAILABLE:
-        return _search_youtube_api_fallback(query, artist)
+        print("[YouTube] yt-dlp chưa được cài đặt.")
+        return None, None
 
+    cookie_path, _, _ = get_youtube_cookie_status()
+    yt_proxy = os.environ.get("YT_PROXY_URL", "").strip()
+
+    if not cookie_path and not yt_proxy and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
+        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị chặn bot, chưa nạp cookies) -> chuyển nguồn kế tiếp...")
+        return None, None
+
+    player_clients = ['web', 'tv'] if cookie_path else ['android_vr', 'tv', 'web']
     ydl_logger = _QuietYdlLogger()
-    flat_opts = apply_ydl_cookies({
+    base_opts = {
+        'format': 'bestaudio[ext=m4a]/bestaudio/best/18/b',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'ignoreerrors': True,
-        'extract_flat': 'in_playlist',
         'logger': ydl_logger,
-        'socket_timeout': 5,
-    })
+        'socket_timeout': 6,
+        'extractor_args': {
+            'youtube': {
+                'player_client': player_clients,
+            }
+        },
+    }
+    if cookie_path:
+        base_opts["cookiefile"] = cookie_path
+    if yt_proxy:
+        base_opts["proxy"] = yt_proxy
 
-    print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
+    search_query = f"{query} {artist}".strip()
+    print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}' (cookies={'CÓ' if cookie_path else 'KHÔNG'})...")
+
+    # Bước 1: Lấy danh sách metadata nhẹ bằng extract_flat
+    flat_opts = dict(base_opts)
+    flat_opts['extract_flat'] = 'in_playlist'
 
     standard_candidates = []
     derivative_candidates = []
@@ -1117,27 +1441,76 @@ def search_youtube_split(query, artist=""):
         print(f"[YouTube] Lỗi tìm danh sách video: {e}")
 
     if not standard_candidates and not derivative_candidates:
-        return _search_youtube_api_fallback(query, artist)
+        reason = ydl_logger.last_error or "Không có kết quả trả về"
+        print(f"[YouTube] Không tìm thấy video phù hợp ({reason})")
+        return None, None
 
-    # Chọn ngay 1 bài chuẩn tốt nhất đầu tiên (ưu tiên khớp tên & thời lượng >= 45s)
-    best_std = _pick_best_entry(standard_candidates, query)
-    if best_std and best_std.get('id'):
-        vid = best_std['id']
-        title = best_std.get('title') or query
-        uploader = best_std.get('uploader') or artist or "YouTube"
-        print(f"[YouTube] Chọn bài chuẩn đầu tiên: '{title}' (id={vid}) -> lấy link qua Piped/Invidious...")
-        res = _resolve_single_yt_via_public_apis(vid, fallback_title=title, fallback_uploader=uploader)
-        return (res, None) if res else (None, None)
+    # Bước 2: Giải mã stream audio trực tiếp cho tối đa 2 ứng viên tốt nhất
+    resolve_opts = dict(base_opts)
+    resolve_opts['extract_flat'] = False
 
-    # Nếu hoàn toàn không có bản chuẩn, chọn 1 bài remix/cover đầu tiên làm dự phòng vòng 2
-    best_deriv = _pick_best_entry(derivative_candidates, query)
-    if best_deriv and best_deriv.get('id'):
-        vid = best_deriv['id']
-        title = best_deriv.get('title') or query
-        uploader = best_deriv.get('uploader') or artist or "YouTube"
-        print(f"[YouTube] Chỉ thấy bản remix/cover đầu tiên: '{title}' (id={vid}) -> giữ dự phòng vòng 2...")
-        res = _resolve_single_yt_via_public_apis(vid, fallback_title=title, fallback_uploader=uploader)
-        return (None, res) if res else (None, None)
+    def resolve_one_yt(candidate):
+        if not candidate:
+            return None
+        vid = candidate.get('id')
+        watch_url = f"https://www.youtube.com/watch?v={vid}" if vid else candidate.get('url')
+        if not watch_url:
+            return None
+        ydl_logger.last_error = ""
+        try:
+            with yt_dlp.YoutubeDL(resolve_opts) as ydl:
+                detail = ydl.extract_info(watch_url, download=False)
+            if isinstance(detail, dict) and detail.get('url'):
+                stream_u = detail.get('url')
+                remember_stream_headers(stream_u, detail.get('http_headers'))
+                title = detail.get('title') or candidate.get('title') or query
+                uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
+                return {
+                    "audio_url": stream_u,
+                    "title": title,
+                    "safe_title": sanitize_filename(title),
+                    "artist": uploader,
+                }
+        except Exception as e:
+            ydl_logger.last_error = str(e)
+
+        err_msg = ydl_logger.last_error or "Không trích xuất được luồng audio"
+        if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
+            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
+            if not cookie_path:
+                print("[YouTube] IP bị YouTube chặn bot (thiếu cookies) -> tạm bỏ qua YouTube 30 phút.")
+            else:
+                print("[YouTube] Cookies hiện tại đã hết hạn hoặc bị YouTube từ chối -> tạm bỏ qua YouTube 30 phút.")
+            return "YT_BLOCKED"
+        if "Requested format is not available" in err_msg and not cookie_path and not yt_proxy:
+            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
+            print("[YouTube] IP bị YouTube ẩn luồng audio (cần cookies hoặc IP gia đình) -> tạm bỏ qua YouTube 30 phút.")
+            return "YT_BLOCKED"
+        print(f"[YouTube] Bỏ qua video '{candidate.get('title', '')}': {err_msg}")
+        return None
+
+    ordered_std = sorted(
+        standard_candidates,
+        key=lambda e: (
+            1 if (is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45) else 0,
+            1 if (e.get('duration') or 0) >= 45 else 0,
+        ),
+        reverse=True,
+    )
+    for cand in ordered_std[:2]:
+        std_res = resolve_one_yt(cand)
+        if std_res == "YT_BLOCKED":
+            return None, None
+        if isinstance(std_res, dict):
+            print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
+            return std_res, None
+
+    if not ordered_std and derivative_candidates:
+        deriv_pick = _pick_best_entry(derivative_candidates, query)
+        deriv_res = resolve_one_yt(deriv_pick)
+        if isinstance(deriv_res, dict):
+            print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+            return None, deriv_res
 
     return None, None
 
@@ -1166,7 +1539,12 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/config":
-            self.send_json({"success": True, "config": SERVER_CONFIG})
+            _, cookie_label, _ = get_youtube_cookie_status()
+            self.send_json({
+                "success": True,
+                "config": SERVER_CONFIG,
+                "youtube_cookies_status": cookie_label or "Chưa nạp",
+            })
             return
 
         if path == "/stream_pcm":
@@ -1212,10 +1590,22 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
         try:
             content_len = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(min(content_len, 4096))
+            raw = self.rfile.read(min(content_len, 65536))
             data = json.loads(raw.decode("utf-8")) if raw else {}
         except Exception as e:
             self.send_json({"success": False, "message": f"Invalid JSON: {e}"}, status_code=400)
+            return
+
+        if data.get("clear_youtube_cookies"):
+            clear_youtube_cookies()
+            print("[Cookies] Đã xóa YouTube cookies tạm.")
+            self.send_json({"success": True, "message": "Đã xóa YouTube cookies.", "config": SERVER_CONFIG})
+            return
+
+        if "youtube_cookies" in data:
+            ok, msg = save_youtube_cookies(str(data.get("youtube_cookies") or ""))
+            print(f"[Cookies] {msg}")
+            self.send_json({"success": ok, "message": msg, "config": SERVER_CONFIG}, status_code=(200 if ok else 400))
             return
 
         if "online_server_url" in data:
@@ -1291,7 +1681,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         disabled = set(SERVER_CONFIG.get("disabled_sources") or [])
         active_sources = [s for s in configured_order if s not in disabled]
 
-        # Nếu client chỉ định rõ ?source=youtube / soundcloud / zingmp3 / upstream -> ưu tiên nguồn đó lên đầu
         if source in ALL_ONLINE_SOURCES:
             active_sources = [source] + [s for s in active_sources if s != source]
 
@@ -1325,9 +1714,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             return True
 
         def try_online():
-            # Bộ đệm giữ các bản remix/cover tìm thấy ở Vòng 1 để dùng ở Vòng 2 mà không phải gọi lại API
             deferred_payloads = {}
             zing_deferred_candidates = []
+            nct_deferred_candidates = []
 
             def send_track_payload(payload):
                 self.send_json(payload)
@@ -1359,6 +1748,29 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             print(f"[Upstream] Chỉ thấy bản remix/cover '{up['song_name']}' -> giữ dự phòng vòng 2")
                             deferred_payloads["upstream"] = payload
 
+                elif src == "jiosaavn":
+                    js_std, js_deriv = search_jiosaavn_split(song, artist)
+                    if js_std:
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(js_std['audio_url'])}&title={urllib.parse.quote(js_std['safe_title'] or js_std['title'] or song)}&transcode=mp3"
+                        lyric_url = resolve_lyrics(song or js_std['title'], js_std['artist'] or artist, js_std['safe_title'] or js_std['title'] or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "jiosaavn",
+                            "song_name": js_std['title'] or song,
+                            "artist_name": js_std['artist'] or artist or "JioSaavn",
+                        })
+                    if js_deriv:
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(js_deriv['audio_url'])}&title={urllib.parse.quote(js_deriv['safe_title'] or js_deriv['title'] or song)}&transcode=mp3"
+                        deferred_payloads["jiosaavn"] = {
+                            "audio_url": proxy_audio_url,
+                            "song_name": js_deriv['title'] or song,
+                            "artist_name": js_deriv['artist'] or artist or "JioSaavn",
+                            "cache_key": js_deriv['safe_title'] or js_deriv['title'] or song,
+                        }
+
                 elif src == "zingmp3":
                     std_list, deriv_list = search_zing_candidates(song, artist)
                     zing_deferred_candidates = deriv_list
@@ -1380,6 +1792,29 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
+                        })
+
+                elif src == "nct":
+                    std_list, deriv_list = search_nct_candidates(song, artist)
+                    nct_deferred_candidates = deriv_list
+                    nct_hit = resolve_nct_song_list(std_list, song, artist)
+                    if nct_hit:
+                        nct_url = nct_hit["stream_url"]
+                        nct_ext = nct_hit["ext"]
+                        song_title = nct_hit["song_name"]
+                        song_artist = nct_hit["artist_name"]
+                        need_tc = (nct_ext and nct_ext != "mp3") or (".m3u8" in nct_url.lower())
+                        tc_suffix = "&transcode=mp3" if need_tc else ""
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(nct_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
+                        lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "nct",
+                            "song_name": song_title or song,
+                            "artist_name": song_artist or artist or "NhacCuaTui",
                         })
 
                 elif src == "soundcloud":
@@ -1438,6 +1873,19 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 if src == "upstream" and "upstream" in deferred_payloads:
                     return send_track_payload(deferred_payloads["upstream"])
 
+                elif src == "jiosaavn" and "jiosaavn" in deferred_payloads:
+                    item = deferred_payloads["jiosaavn"]
+                    lyric_url = resolve_lyrics(song or item["song_name"], item["artist_name"], item["cache_key"])
+                    return send_track_payload({
+                        "status": 200,
+                        "audio_url": item["audio_url"],
+                        "lyric_url": lyric_url,
+                        "language": "vietnamese",
+                        "source": "jiosaavn",
+                        "song_name": item["song_name"],
+                        "artist_name": item["artist_name"],
+                    })
+
                 elif src == "zingmp3" and zing_deferred_candidates:
                     zing_hit = resolve_zing_song_list(zing_deferred_candidates, song, artist)
                     if zing_hit:
@@ -1457,6 +1905,27 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
+                        })
+
+                elif src == "nct" and nct_deferred_candidates:
+                    nct_hit = resolve_nct_song_list(nct_deferred_candidates, song, artist)
+                    if nct_hit:
+                        nct_url = nct_hit["stream_url"]
+                        nct_ext = nct_hit["ext"]
+                        song_title = nct_hit["song_name"]
+                        song_artist = nct_hit["artist_name"]
+                        need_tc = (nct_ext and nct_ext != "mp3") or (".m3u8" in nct_url.lower())
+                        tc_suffix = "&transcode=mp3" if need_tc else ""
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(nct_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
+                        lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "nct",
+                            "song_name": song_title or song,
+                            "artist_name": song_artist or artist or "NhacCuaTui",
                         })
 
                 elif src == "soundcloud":
@@ -1541,7 +2010,10 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             or ("youtube.com" in lower_url)
             or ("soundcloud.com" in lower_url)
             or ("sndcdn.com" in lower_url)
+            or ("saavncdn.com" in lower_url)
             or (".m3u8" in lower_url)
+            or (".mp4" in lower_url)
+            or (".m4a" in lower_url)
             or (transcode == "mp3")
         )
 
@@ -1693,7 +2165,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         print(f"[FFmpeg Transcode] Hoàn tất truyền {total_sent} bytes MP3 cho ESP32.")
 
     def stream_direct_mp3(self, target_url, title, enable_cache=None):
-        """Stream trực tiếp MP3 gốc từ CDN về ESP32 (mặc định không lưu cache đĩa)"""
+        """Stream trực tiếp MP3 gốc từ CDN (Zing MP3 / NCT) về ESP32"""
         if not REQUESTS_AVAILABLE:
             self.send_error(500, "Requests library not available")
             return
@@ -1701,9 +2173,11 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         should_cache = SERVER_CONFIG.get("enable_cache", False) if enable_cache is None else bool(enable_cache)
         print(f"[Direct Proxy] Bắt đầu truyền luồng MP3 cho ESP32: {title}")
 
+        lower_u = target_url.lower()
+        referer = "https://www.nhaccuatui.com/" if ("nhaccuatui.com" in lower_u or "nixcdn.com" in lower_u) else "https://zingmp3.vn/"
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Referer': 'https://zingmp3.vn/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Referer': referer,
             'Accept': '*/*'
         }
         if 'Range' in self.headers:
@@ -1836,7 +2310,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         priority_display = "Ưu tiên Online trước → Fallback Local" if SERVER_CONFIG.get("search_priority") != "local_first" else "Ưu tiên Local trước → Fallback Online"
         cache_enabled = bool(SERVER_CONFIG.get("enable_cache", False))
         lyrics_enabled = bool(SERVER_CONFIG.get("enable_lyrics", False))
-        yt_cookies_ready = bool(os.environ.get("YTDLP_COOKIES_DATA", "").strip() or os.path.isfile(os.path.join(BASE_DIR, "cookies.txt")))
+        cookie_path, cookie_status_label, _ = get_youtube_cookie_status()
 
         html = f"""<!DOCTYPE html>
 <html lang="vi">
@@ -1855,10 +2329,13 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         .feature-tag {{ display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 4px; margin-left: 8px; font-weight: bold; }}
         .tag-active {{ background: #0284c7; color: white; }}
         .tag-inactive {{ background: #64748b; color: #cbd5e1; }}
-        input[type=text], select {{ padding: 10px; width: 65%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; }}
+        input[type=text], select, textarea {{ padding: 10px; width: 68%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; font-family: inherit; }}
+        textarea {{ width: 95%; font-family: monospace; font-size: 12px; resize: vertical; }}
         button {{ padding: 10px 18px; border-radius: 6px; border: none; background: #38bdf8; color: #000; font-weight: bold; cursor: pointer; }}
         button:hover {{ background: #7dd3fc; }}
-        .order-list {{ list-style: none; padding: 0; margin: 8px 0 12px 0; max-width: 560px; }}
+        button.btn-secondary {{ background: #475569; color: #f8fafc; margin-left: 6px; }}
+        button.btn-secondary:hover {{ background: #64748b; }}
+        .order-list {{ list-style: none; padding: 0; margin: 8px 0 12px 0; max-width: 580px; }}
         .order-item {{ display: flex; align-items: center; justify-content: space-between; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; }}
         .order-item.disabled {{ opacity: 0.55; }}
         .order-left {{ display: flex; align-items: center; gap: 10px; }}
@@ -1866,7 +2343,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         .order-btns button {{ padding: 4px 10px; font-size: 12px; margin-left: 4px; background: #334155; color: #f8fafc; }}
         .order-btns button:hover:not(:disabled) {{ background: #475569; }}
         .order-btns button:disabled {{ opacity: 0.35; cursor: not-allowed; }}
-        #testResult, #cfgStatus {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
+        details {{ margin-top: 12px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 10px 12px; }}
+        summary {{ cursor: pointer; font-weight: bold; color: #38bdf8; }}
+        #testResult, #cfgStatus, #cookieStatus {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
     </style>
 </head>
 <body>
@@ -1900,6 +2379,18 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             <br>
             <button onclick="saveConfig()">Lưu cấu hình</button>
             <div id="cfgStatus">Upstream hiện tại: {upstream_display} | Auto-Cache: {'BẬT' if cache_enabled else 'TẮT (Stream thẳng)'}</div>
+
+            <details>
+                <summary>🍪 Nạp YouTube Cookies trực tiếp (Tùy chọn - dùng sau này khi chạy Cloud)</summary>
+                <p style="font-size:13px;color:#cbd5e1;margin:8px 0;">
+                    Hỗ trợ cả định dạng <b>Netscape cookies.txt</b> (xuất từ tiện ích <i>Get cookies.txt LOCALLY</i>) lẫn chuỗi <b>Cookie header</b> từ trình duyệt.
+                    Cookie được lưu tạm trên RAM/ổ tạm của server, không ghi vào file cấu hình công khai.
+                </p>
+                <textarea id="ytCookiesInput" rows="4" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;2147483647&#9;..."></textarea><br>
+                <button type="button" onclick="saveCookies()">Nạp Cookies YouTube</button>
+                <button type="button" class="btn-secondary" onclick="clearCookies()">Xóa Cookies</button>
+                <div id="cookieStatus">Trạng thái Cookies hiện tại: {cookie_status_label if cookie_path else 'Chưa nạp (dùng player_client android_vr/tv mặc định)'}</div>
+            </details>
         </div>
 
         <div class="info-card">
@@ -1908,14 +2399,20 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 <li>Chế độ lọc phiên bản:
                     <span class="feature-tag tag-active">Tìm Bản Chuẩn trước → Remix/Cover sau</span>
                 </li>
+                <li>JioSaavn (Nhạc Quốc tế / US-UK bản chuẩn):
+                    <span class="feature-tag {'tag-active' if REQUESTS_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if REQUESTS_AVAILABLE else 'CHƯA CÀI'}</span>
+                </li>
+                <li>Zing MP3 (Nhạc Việt miễn phí không VIP):
+                    <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'CHƯA CÀI'}</span>
+                </li>
+                <li>Nhạc Của Tui - NCT (Nhạc Việt &amp; Quốc tế MP3):
+                    <span class="feature-tag {'tag-active' if REQUESTS_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if REQUESTS_AVAILABLE else 'CHƯA CÀI'}</span>
+                </li>
                 <li>SoundCloud Miễn phí (yt-dlp + Tự lọc bỏ DRM Go+):
                     <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
                 </li>
-                <li>YouTube / YouTube Music (yt-dlp + Cookies Env):
-                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT (Có Cookies)' if yt_cookies_ready else ('ĐÃ BẬT (Chưa nạp Cookies)' if YTDLP_AVAILABLE else 'CHƯA CÀI')}</span>
-                </li>
-                <li>Zing MP3 (bài miễn phí không VIP qua yt-dlp):
-                    <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'CHƯA CÀI'}</span>
+                <li>YouTube / YouTube Music (yt-dlp trực tiếp):
+                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{('ĐÃ BẬT (' + cookie_status_label + ')') if (YTDLP_AVAILABLE and cookie_path) else ('ĐÃ BẬT (Không Cookies - android_vr/tv)' if YTDLP_AVAILABLE else 'CHƯA CÀI')}</span>
                 </li>
                 <li>Lời bài hát đồng bộ LRCLib (https://lrclib.net):
                     <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and lyrics_enabled) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and lyrics_enabled) else 'TẮT (Tối ưu RAM ESP32)'}</span>
@@ -1935,7 +2432,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
         <div class="info-card">
             <h3>🔍 Thử nghiệm tìm kiếm bài hát:</h3>
-            <input type="text" id="songInput" placeholder="Nhập tên bài hát (VD: Cắt Đôi Nỗi Sầu, Memories)...">
+            <input type="text" id="songInput" placeholder="Nhập tên bài hát (VD: Memories, Cắt Đôi Nỗi Sầu, Lạc Trôi)...">
             <button onclick="testSearch()">Tìm kiếm</button>
             <div id="testResult">Kết quả kiểm tra API sẽ hiển thị ở đây...</div>
         </div>
@@ -1950,14 +2447,20 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         const initCfg = {cfg_json};
         const SOURCE_LABELS = {{
             upstream: 'Upstream Server (/stream_pcm ngoài)',
+            jiosaavn: 'JioSaavn (Nhạc Quốc tế / US-UK bản chuẩn)',
             zingmp3: 'Zing MP3 (Nhạc Việt miễn phí không VIP)',
+            nct: 'Nhạc Của Tui - NCT (Nhạc Việt & Quốc tế MP3)',
             soundcloud: 'SoundCloud (Miễn phí, lọc bỏ DRM Go+)',
-            youtube: 'YouTube / YouTube Music'
+            youtube: 'YouTube / YouTube Music (yt-dlp trực tiếp)'
         }};
 
+        const DEFAULT_ORDER = ['upstream', 'jiosaavn', 'zingmp3', 'nct', 'soundcloud', 'youtube'];
         let currentOrder = Array.isArray(initCfg.source_order) && initCfg.source_order.length
             ? [...initCfg.source_order]
-            : ['upstream', 'zingmp3', 'soundcloud', 'youtube'];
+            : [...DEFAULT_ORDER];
+        DEFAULT_ORDER.forEach(s => {{
+            if (!currentOrder.includes(s)) currentOrder.push(s);
+        }});
         let disabledSet = new Set(Array.isArray(initCfg.disabled_sources) ? initCfg.disabled_sources : []);
 
         document.getElementById('onlineUrlInput').value = initCfg.online_server_url || '';
@@ -2028,6 +2531,45 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 }});
         }}
 
+        function saveCookies() {{
+            const youtube_cookies = document.getElementById('ytCookiesInput').value.trim();
+            const statusDiv = document.getElementById('cookieStatus');
+            if (!youtube_cookies) {{
+                statusDiv.innerText = 'Vui lòng dán nội dung cookies trước khi bấm Nạp.';
+                return;
+            }}
+            statusDiv.innerText = 'Đang kiểm tra và nạp cookies...';
+            fetch('/config', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ youtube_cookies }})
+            }})
+                .then(r => r.json())
+                .then(data => {{
+                    statusDiv.innerText = data.message || JSON.stringify(data);
+                    if (data.success) document.getElementById('ytCookiesInput').value = '';
+                }})
+                .catch(err => {{
+                    statusDiv.innerText = 'Lỗi nạp cookies: ' + err;
+                }});
+        }}
+
+        function clearCookies() {{
+            const statusDiv = document.getElementById('cookieStatus');
+            fetch('/config', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ clear_youtube_cookies: true }})
+            }})
+                .then(r => r.json())
+                .then(data => {{
+                    statusDiv.innerText = data.message || 'Đã xóa cookies.';
+                }})
+                .catch(err => {{
+                    statusDiv.innerText = 'Lỗi xóa cookies: ' + err;
+                }});
+        }}
+
         function testSearch() {{
             const song = document.getElementById('songInput').value;
             if (!song) return;
@@ -2055,6 +2597,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
 def main():
     local_ip = get_local_ip()
+    _, cookie_label, _ = get_youtube_cookie_status()
     print("=" * 65)
     print("   XIAOZHI DEDICATED MUSIC SERVER (ONLINE + LOCAL FALLBACK)")
     print("=" * 65)
@@ -2064,8 +2607,9 @@ def main():
     print(f"[*] Thứ tự nguồn Online  : {SERVER_CONFIG.get('source_order')} (Tắt: {SERVER_CONFIG.get('disabled_sources')})")
     print(f"[*] Auto-Cache xuống đĩa : {'BẬT' if SERVER_CONFIG.get('enable_cache') else 'TẮT (Stream trực tiếp)'}")
     print(f"[*] Upstream Online URL  : {SERVER_CONFIG.get('online_server_url') or '(không dùng)'}")
-    print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp)' if YTDLP_AVAILABLE else 'TẮT'}")
-    print(f"[*] Zing MP3 (non-VIP)   : {'BẬT (yt-dlp + ac.mp3.zing.vn)' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'TẮT'}")
+    print(f"[*] JioSaavn (US-UK/QT)  : {'BẬT (API + DES-ECB)' if REQUESTS_AVAILABLE else 'TẮT'}")
+    print(f"[*] Zing MP3 / NCT       : {'BẬT' if REQUESTS_AVAILABLE else 'TẮT'}")
+    print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp, cookies=' + (cookie_label or 'không') + ')' if YTDLP_AVAILABLE else 'TẮT'}")
     print(f"[*] Lyrics LRCLib        : {'BẬT (lrclib.net)' if (REQUESTS_AVAILABLE and SERVER_CONFIG.get('enable_lyrics')) else 'TẮT mặc định (tối ưu RAM ESP32)'}")
     ffmpeg_bin = get_ffmpeg_bin()
     print(f"[*] FFmpeg Transcoder    : {'SẴN SÀNG (' + ffmpeg_bin + f', {FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE})' if ffmpeg_bin else 'CHƯA CÓ (cần chạy start_server.bat)'}")
