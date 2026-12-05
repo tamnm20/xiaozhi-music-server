@@ -28,6 +28,7 @@ import hashlib
 import subprocess
 import shutil
 import tempfile
+import http.cookiejar
 import collections
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -276,18 +277,47 @@ def get_ffmpeg_readrate_args(ffmpeg_bin):
     return []
 
 
+def _normalize_cookies_to_netscape(raw_str):
+    """Chuyển đổi chuỗi Cookie header thô (k1=v1; k2=v2) sang chuẩn Netscape 7 cột nếu cần"""
+    has_netscape_tabs = any(
+        not ln.strip().startswith("#") and ln.count("\t") >= 6
+        for ln in raw_str.splitlines() if ln.strip()
+    )
+    if has_netscape_tabs:
+        return raw_str.strip() + "\n"
+
+    joined = "; ".join(ln.strip() for ln in raw_str.splitlines() if ln.strip())
+    if joined.lower().startswith("cookie:"):
+        joined = joined[7:].strip()
+    lines = ["# Netscape HTTP Cookie File"]
+    for part in joined.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name, val = name.strip(), val.strip()
+        if name:
+            lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{val}")
+    return "\n".join(lines) + "\n"
+
+
 def apply_ydl_cookies(ydl_opts):
-    """Nạp cookies YouTube từ biến môi trường YTDLP_COOKIES_DATA hoặc file cookies.txt"""
+    """Nạp và kiểm tra cookies YouTube từ biến môi trường YTDLP_COOKIES_DATA hoặc file cookies.txt"""
     cookies_data = os.environ.get("YTDLP_COOKIES_DATA", "").strip()
     if cookies_data:
         tmp_cookies = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
         try:
+            netscape_content = _normalize_cookies_to_netscape(cookies_data)
             with open(tmp_cookies, "w", encoding="utf-8") as f:
-                f.write(cookies_data + "\n")
-            ydl_opts["cookiefile"] = tmp_cookies
-            return ydl_opts
+                f.write(netscape_content)
+            cj = http.cookiejar.MozillaCookieJar(tmp_cookies)
+            cj.load(ignore_discard=True, ignore_expires=True)
+            if len(cj) > 0:
+                ydl_opts["cookiefile"] = tmp_cookies
+                return ydl_opts
+            print("[Cookies] Cảnh báo: YTDLP_COOKIES_DATA không chứa cookie hợp lệ nào.")
         except Exception as e:
-            print(f"[Cookies] Không thể ghi file cookie tạm: {e}")
+            print(f"[Cookies] Lỗi nạp YTDLP_COOKIES_DATA: {e}")
 
     cookies_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if not cookies_path:
@@ -501,7 +531,10 @@ def search_local_music(song_name, artist_name=""):
 # 5. Chuẩn hóa tên bài hát, Lyrics Online (LRCLib) & Upstream Server
 # -------------------------------------------------------------
 class _QuietYdlLogger:
-    """Bộ lọc log yt-dlp để bỏ qua thông báo VIP/DRM ồn ào"""
+    """Bộ lọc log yt-dlp: ẩn thông báo VIP ồn ào nhưng giữ lại lỗi cuối để chẩn đoán"""
+    def __init__(self):
+        self.last_error = ""
+
     def debug(self, msg):
         pass
 
@@ -509,7 +542,8 @@ class _QuietYdlLogger:
         pass
 
     def error(self, msg):
-        pass
+        if msg:
+            self.last_error = str(msg).strip()
 
 
 def is_title_match(query_song, candidate_title):
@@ -867,77 +901,114 @@ _YT_BOT_BLOCKED_UNTIL = 0.0
 
 def search_youtube_split(query, artist=""):
     """
-    Tìm trên YouTube và tách kết quả thành:
-      (standard_result, derivative_result)
+    Tìm nhanh trên YouTube theo 2 bước để không làm timeout ESP32:
+      Bước 1: Lấy danh sách metadata nhẹ (extract_flat) trong ~0.5s và lọc bản chuẩn / bản remix
+      Bước 2: Chỉ giải mã luồng audio cho đúng 1 video ứng viên tốt nhất
     """
     global _YT_BOT_BLOCKED_UNTIL
     if not YTDLP_AVAILABLE:
         print("[YouTube] yt-dlp chưa được cài đặt.")
         return None, None
 
-    ydl_opts = apply_ydl_cookies({
+    ydl_logger = _QuietYdlLogger()
+    base_opts = apply_ydl_cookies({
         'format': 'bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'ignoreerrors': True,
-        'logger': _QuietYdlLogger(),
-        'extract_flat': False,
-        'socket_timeout': 10,
+        'logger': ydl_logger,
+        'socket_timeout': 8,
     })
 
-    if "cookiefile" not in ydl_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
-        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị yêu cầu xác minh bot)...")
+    if "cookiefile" not in base_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
+        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị chặn bot, chưa nạp cookies)...")
         return None, None
 
     search_query = f"{query} {artist}".strip()
     print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
 
-    standard_entries = []
-    derivative_entries = []
+    # Bước 1: Tìm danh sách video nhanh bằng extract_flat (không tải player JS cho cả 6 video)
+    flat_opts = dict(base_opts)
+    flat_opts['extract_flat'] = 'in_playlist'
+
+    standard_candidates = []
+    derivative_candidates = []
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch5:{search_query}", download=False)
-        entries = [
+        with yt_dlp.YoutubeDL(flat_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch6:{search_query}", download=False)
+        raw_entries = [
             e for e in ((info or {}).get('entries') or [])
-            if isinstance(e, dict) and e.get('url')
+            if isinstance(e, dict) and (e.get('id') or e.get('url'))
         ]
-        for e in entries:
+        for e in raw_entries:
             title = e.get('title') or ''
             if is_derivative_version(query, artist, title):
-                derivative_entries.append(e)
+                derivative_candidates.append(e)
             else:
-                standard_entries.append(e)
+                standard_candidates.append(e)
     except Exception as e:
-        err_msg = str(e)
-        if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
-            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
-            print("[YouTube] IP bị YouTube yêu cầu xác minh bot -> tạm bỏ qua YouTube 30 phút để tránh timeout ESP32.")
-        else:
-            print(f"[YouTube] Lỗi tìm kiếm yt-dlp: {err_msg}")
+        print(f"[YouTube] Lỗi tìm danh sách video: {e}")
 
-    def format_yt(entry):
-        if not entry:
+    if not standard_candidates and not derivative_candidates:
+        reason = ydl_logger.last_error or "Không có kết quả trả về"
+        print(f"[YouTube] Không tìm thấy video phù hợp ({reason})")
+        return None, None
+
+    # Bước 2: Chỉ trích xuất stream audio thật cho đúng 1 ứng viên được chọn
+    resolve_opts = dict(base_opts)
+    resolve_opts['extract_flat'] = False
+
+    def resolve_one_yt(candidate):
+        if not candidate:
             return None
-        title = entry.get('title') or query
-        uploader = entry.get('uploader') or artist or "YouTube"
-        return {
-            "audio_url": entry.get('url'),
-            "title": title,
-            "safe_title": sanitize_filename(title),
-            "artist": uploader,
-        }
+        vid = candidate.get('id')
+        watch_url = f"https://www.youtube.com/watch?v={vid}" if vid else candidate.get('url')
+        if not watch_url:
+            return None
+        ydl_logger.last_error = ""
+        try:
+            with yt_dlp.YoutubeDL(resolve_opts) as ydl:
+                detail = ydl.extract_info(watch_url, download=False)
+            if isinstance(detail, dict) and detail.get('url'):
+                title = detail.get('title') or candidate.get('title') or query
+                uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
+                return {
+                    "audio_url": detail.get('url'),
+                    "title": title,
+                    "safe_title": sanitize_filename(title),
+                    "artist": uploader,
+                }
+        except Exception as e:
+            ydl_logger.last_error = str(e)
 
-    std_res = format_yt(_pick_best_entry(standard_entries, query))
-    deriv_res = format_yt(_pick_best_entry(derivative_entries, query))
+        err_msg = ydl_logger.last_error or "Không trích xuất được luồng audio"
+        if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
+            if "cookiefile" not in base_opts:
+                _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
+                print("[YouTube] IP bị YouTube chặn bot (thiếu cookies) -> tạm bỏ qua YouTube 30 phút.")
+            else:
+                print("[YouTube] Cookies hiện tại đã hết hạn hoặc bị YouTube từ chối -> chuyển sang nguồn kế tiếp.")
+        else:
+            print(f"[YouTube] Không lấy được link phát ({err_msg})")
+        return None
 
+    std_pick = _pick_best_entry(standard_candidates, query)
+    std_res = resolve_one_yt(std_pick)
     if std_res:
         print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
-    elif deriv_res:
-        print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+        return std_res, None
 
-    return std_res, deriv_res
+    # Chỉ thử giải mã bản remix/cover nếu không tìm được bản chuẩn nào
+    if not std_pick:
+        deriv_pick = _pick_best_entry(derivative_candidates, query)
+        deriv_res = resolve_one_yt(deriv_pick)
+        if deriv_res:
+            print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+            return None, deriv_res
+
+    return None, None
 
 
 # -------------------------------------------------------------
