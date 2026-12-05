@@ -919,6 +919,11 @@ def search_youtube_split(query, artist=""):
         'ignoreerrors': True,
         'logger': ydl_logger,
         'socket_timeout': 8,
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['android_vr', 'tv', 'web'],
+            }
+        },
     })
 
     if "cookiefile" not in base_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
