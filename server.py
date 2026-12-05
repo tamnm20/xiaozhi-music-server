@@ -533,6 +533,81 @@ def is_valid_mp3_file(file_path):
     return False
 
 
+def probe_audio_duration(file_path):
+    """Ước lượng thời lượng (giây) của file nhạc local nhanh qua ffprobe hoặc MP3 frame bitrate"""
+    if not file_path or not os.path.isfile(file_path):
+        return 0
+    ffmpeg_bin = get_ffmpeg_bin()
+    if ffmpeg_bin:
+        ffprobe_bin = os.path.join(os.path.dirname(ffmpeg_bin), "ffprobe" + (".exe" if os.name == "nt" else ""))
+        if os.path.isfile(ffprobe_bin):
+            try:
+                out = subprocess.check_output(
+                    [
+                        ffprobe_bin,
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        file_path,
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=3,
+                ).strip()
+                dur_val = int(float(out))
+                if dur_val > 0:
+                    return dur_val
+            except Exception:
+                pass
+
+    # Fallback thuần Python cho file MP3 CBR: đọc bitrate tại frame MP3 đầu tiên
+    try:
+        file_size = os.path.getsize(file_path)
+        with open(file_path, 'rb') as f:
+            offset = 0
+            while offset + 10 < file_size:
+                f.seek(offset)
+                tag_hdr = f.read(10)
+                if (
+                    len(tag_hdr) == 10
+                    and tag_hdr[:3] == b'ID3'
+                    and tag_hdr[3] < 0xFF
+                    and tag_hdr[4] < 0xFF
+                    and all((b & 0x80) == 0 for b in tag_hdr[6:10])
+                ):
+                    tag_size = (
+                        ((tag_hdr[6] & 0x7F) << 21)
+                        | ((tag_hdr[7] & 0x7F) << 14)
+                        | ((tag_hdr[8] & 0x7F) << 7)
+                        | (tag_hdr[9] & 0x7F)
+                    )
+                    offset += 10 + tag_size + (10 if (tag_hdr[5] & 0x10) else 0)
+                else:
+                    break
+            f.seek(offset)
+            buf = f.read(8192)
+            for pos in range(0, max(0, len(buf) - 4)):
+                parsed = _parse_mp3_frame_header(buf[pos:pos + 4])
+                if not parsed:
+                    continue
+                hdr_bytes = buf[pos:pos + 4]
+                val = int.from_bytes(hdr_bytes, 'big')
+                ver = (val >> 19) & 3
+                br_idx = (val >> 12) & 15
+                bitrate_v1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+                bitrate_v2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+                br_kbps = (bitrate_v1 if ver == 3 else bitrate_v2)[br_idx]
+                audio_bytes = max(0, file_size - offset - pos)
+                if br_kbps > 0 and audio_bytes > 0:
+                    return max(1, int((audio_bytes * 8) / (br_kbps * 1000)))
+    except Exception:
+        pass
+    return 0
+
+
 def get_local_ip():
     """Lấy địa chỉ IP nội mạng LAN của máy tính đang chạy server"""
     try:
@@ -810,12 +885,22 @@ def search_upstream_server(song, artist="", source="auto"):
             raw_audio = (data.get("audio_url") or "").strip()
             if raw_audio:
                 raw_lyric = (data.get("lyric_url") or "").strip()
+                try:
+                    up_dur = int(float(data.get("duration") or 0))
+                except (TypeError, ValueError):
+                    up_dur = 0
+                if up_dur <= 0:
+                    try:
+                        up_dur = int(float(data.get("duration_ms") or 0) // 1000)
+                    except (TypeError, ValueError):
+                        up_dur = 0
                 return {
                     "audio_url": resolve_upstream_url(upstream_url, raw_audio),
                     "lyric_url": resolve_upstream_url(upstream_url, raw_lyric) if raw_lyric else "",
                     "song_name": data.get("song_name") or song,
                     "artist_name": data.get("artist_name") or artist or "Online Server",
                     "source": data.get("source") or "upstream_online",
+                    "duration": up_dur,
                 }
         else:
             print(f"[Upstream] Server trực tuyến trả về HTTP {resp.status_code}, chuyển sang nguồn khác...")
@@ -1117,12 +1202,17 @@ def resolve_zing_song_list(song_list, query, artist=""):
             stream_url = info.get('url') if info else None
             if stream_url:
                 ext = (info.get('ext') or '').lower()
-                print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'})!")
+                try:
+                    dur = int(float((info or {}).get('duration') or song.get('duration') or 0))
+                except (TypeError, ValueError):
+                    dur = 0
+                print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'}, {dur}s)!")
                 return {
                     "stream_url": stream_url,
                     "song_name": song_title,
                     "artist_name": song_artist,
                     "ext": ext,
+                    "duration": dur,
                 }
         except Exception:
             print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử bài kế tiếp...")
@@ -1314,12 +1404,17 @@ def resolve_nct_song_list(song_list, query, artist=""):
 
         if stream_url:
             remember_stream_headers(stream_url, headers)
-            print(f"[NCT] Lấy thành công stream ({ext}): '{song_title}'")
+            try:
+                dur = int(float((info or {}).get("duration") or 0)) if YTDLP_AVAILABLE else 0
+            except (TypeError, ValueError):
+                dur = 0
+            print(f"[NCT] Lấy thành công stream ({ext}, {dur}s): '{song_title}'")
             return {
                 "stream_url": stream_url,
                 "song_name": song_title,
                 "artist_name": song_artist,
                 "ext": ext,
+                "duration": dur,
             }
         print(f"[NCT] '{song_title}' yêu cầu VIP hoặc chưa có luồng miễn phí, thử bài kế tiếp...")
 
@@ -1388,11 +1483,16 @@ def search_soundcloud_split(query, artist=""):
         remember_stream_headers(stream_u, entry.get('http_headers'))
         title = entry.get('title') or query
         uploader = entry.get('uploader') or artist or "SoundCloud"
+        try:
+            dur = int(float(entry.get('duration') or 0))
+        except (TypeError, ValueError):
+            dur = 0
         return {
             "audio_url": stream_u,
             "title": title,
             "safe_title": sanitize_filename(title),
             "artist": uploader,
+            "duration": dur,
         }
 
     std_res = format_sc(_pick_best_entry(standard_entries, query))
@@ -1433,12 +1533,17 @@ def search_soundcloud_cover_fallback(query, artist=""):
         if chosen:
             title = chosen.get('title') or query
             uploader = chosen.get('uploader') or "SoundCloud"
-            print(f"[SoundCloud] Tìm thấy bản cover: {title} ({uploader})")
+            try:
+                dur = int(float(chosen.get('duration') or 0))
+            except (TypeError, ValueError):
+                dur = 0
+            print(f"[SoundCloud] Tìm thấy bản cover: {title} ({uploader}, {dur}s)")
             return {
                 "audio_url": chosen.get('url'),
                 "title": title,
                 "safe_title": sanitize_filename(title),
                 "artist": uploader,
+                "duration": dur,
             }
     except Exception as e:
         print(f"[SoundCloud] Lỗi tìm bản cover: {e}")
@@ -1542,11 +1647,16 @@ def search_youtube_split(query, artist=""):
                 remember_stream_headers(stream_u, detail.get('http_headers'))
                 title = detail.get('title') or candidate.get('title') or query
                 uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
+                try:
+                    dur = int(float(detail.get('duration') or candidate.get('duration') or 0))
+                except (TypeError, ValueError):
+                    dur = 0
                 return {
                     "audio_url": stream_u,
                     "title": title,
                     "safe_title": sanitize_filename(title),
                     "artist": uploader,
+                    "duration": dur,
                 }
         except Exception as e:
             ydl_logger.last_error = str(e)
@@ -1775,7 +1885,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             local_file = search_local_music(song, artist)
             if not local_file:
                 return False
-            print(f"[Local] Đã tìm thấy bài hát local: {local_file}")
+            local_path = os.path.join(MUSIC_DIR, local_file)
+            dur_sec = probe_audio_duration(local_path)
+            print(f"[Local] Đã tìm thấy bài hát local: {local_file} ({dur_sec}s)")
             audio_url = f"{base_url}/audio/{urllib.parse.quote(local_file)}"
             local_stem = os.path.splitext(local_file)[0]
             lyric_url = resolve_lyrics(song or local_stem, artist, local_file)
@@ -1787,6 +1899,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 "source": "local",
                 "song_name": local_stem,
                 "artist_name": artist or "Local Library",
+                "duration": dur_sec,
             })
             return True
 
@@ -1819,6 +1932,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": up["source"],
                                 "song_name": up["song_name"],
                                 "artist_name": up["artist_name"],
+                                "duration": int(up.get("duration") or 0),
                             }
                             if not is_derivative_version(song, artist, up["song_name"]):
                                 return send_track_payload(payload)
@@ -1838,6 +1952,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "jiosaavn",
                             "song_name": js_std['title'] or song,
                             "artist_name": js_std['artist'] or artist or "JioSaavn",
+                            "duration": int(js_std.get("duration") or 0),
                         })
                     if js_deriv:
                         proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(js_deriv['audio_url'])}&title={urllib.parse.quote(js_deriv['safe_title'] or js_deriv['title'] or song)}&transcode=mp3"
@@ -1846,6 +1961,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "song_name": js_deriv['title'] or song,
                             "artist_name": js_deriv['artist'] or artist or "JioSaavn",
                             "cache_key": js_deriv['safe_title'] or js_deriv['title'] or song,
+                            "duration": int(js_deriv.get("duration") or 0),
                         }
 
                 elif src == "zingmp3":
@@ -1869,6 +1985,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
+                            "duration": int(zing_hit.get("duration") or 0),
                         })
 
                 elif src == "nct":
@@ -1892,6 +2009,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "nct",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "NhacCuaTui",
+                            "duration": int(nct_hit.get("duration") or 0),
                         })
 
                 elif src == "soundcloud":
@@ -1908,6 +2026,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": "soundcloud",
                                 "song_name": sc_std['title'] or song,
                                 "artist_name": sc_std['artist'] or artist or "SoundCloud",
+                                "duration": int(sc_std.get("duration") or 0),
                             })
                         if sc_deriv:
                             proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_deriv['audio_url'])}&title={urllib.parse.quote(sc_deriv['safe_title'] or sc_deriv['title'] or song)}&transcode=mp3"
@@ -1916,6 +2035,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "song_name": sc_deriv['title'] or song,
                                 "artist_name": sc_deriv['artist'] or artist or "SoundCloud",
                                 "cache_key": sc_deriv['safe_title'] or sc_deriv['title'] or song,
+                                "duration": int(sc_deriv.get("duration") or 0),
                             }
 
                 elif src == "youtube":
@@ -1932,6 +2052,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": "youtube",
                                 "song_name": yt_std['title'] or song,
                                 "artist_name": yt_std['artist'] or artist or "YouTube",
+                                "duration": int(yt_std.get("duration") or 0),
                             })
                         if yt_deriv:
                             proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_deriv['audio_url'])}&title={urllib.parse.quote(yt_deriv['safe_title'] or yt_deriv['title'] or song)}&transcode=mp3"
@@ -1940,6 +2061,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "song_name": yt_deriv['title'] or song,
                                 "artist_name": yt_deriv['artist'] or artist or "YouTube",
                                 "cache_key": yt_deriv['safe_title'] or yt_deriv['title'] or song,
+                                "duration": int(yt_deriv.get("duration") or 0),
                             }
 
             # -------------------------------------------------
@@ -1961,6 +2083,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         "source": "jiosaavn",
                         "song_name": item["song_name"],
                         "artist_name": item["artist_name"],
+                        "duration": int(item.get("duration") or 0),
                     })
 
                 elif src == "zingmp3" and zing_deferred_candidates:
@@ -1982,6 +2105,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
+                            "duration": int(zing_hit.get("duration") or 0),
                         })
 
                 elif src == "nct" and nct_deferred_candidates:
@@ -2003,6 +2127,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "nct",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "NhacCuaTui",
+                            "duration": int(nct_hit.get("duration") or 0),
                         })
 
                 elif src == "soundcloud":
@@ -2017,6 +2142,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "soundcloud",
                             "song_name": item["song_name"],
                             "artist_name": item["artist_name"],
+                            "duration": int(item.get("duration") or 0),
                         })
                     sc_cov = search_soundcloud_cover_fallback(song, artist)
                     if sc_cov:
@@ -2030,6 +2156,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "soundcloud",
                             "song_name": sc_cov['title'] or song,
                             "artist_name": sc_cov['artist'],
+                            "duration": int(sc_cov.get("duration") or 0),
                         })
 
                 elif src == "youtube" and "youtube" in deferred_payloads:
@@ -2043,6 +2170,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         "source": "youtube",
                         "song_name": item["song_name"],
                         "artist_name": item["artist_name"],
+                        "duration": int(item.get("duration") or 0),
                     })
 
             return False
