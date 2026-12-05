@@ -5,12 +5,12 @@ XiaoZhi Dedicated Music Server (Server Nhạc Chuyên Dụng Cho ESP32 XiaoZhi)
 Hỗ trợ chế độ kết hợp Online-first -> Fallback Local:
   1. Upstream Online Music Server (/stream_pcm bên ngoài nếu được cấu hình)
   2. Zing MP3 (bài không VIP qua ac.mp3.zing.vn + yt-dlp)
-  3. SoundCloud miễn phí (yt-dlp scsearch3 + FFmpeg transcode MP3)
-  4. YouTube / YouTube Music (yt-dlp ytsearch1 + FFmpeg transcode MP3)
+  3. SoundCloud miễn phí (yt-dlp scsearch8 + tự bỏ qua bài DRM Go+ + FFmpeg transcode MP3)
+  4. YouTube / YouTube Music (yt-dlp ytsearch3 + hỗ trợ cookies qua biến môi trường + FFmpeg transcode MP3)
   5. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
   6. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache ./lyrics
   7. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
-  8. Tự động lưu cache các bài stream sang MP3 vào ./music và Web Dashboard cấu hình trực tiếp
+  8. Tối ưu chạy Cloud (Render Docker Free) & Web Dashboard cấu hình trực tiếp
 """
 
 import os
@@ -18,6 +18,7 @@ import sys
 import json
 import socket
 import urllib.parse
+import urllib.request
 import unicodedata
 import mimetypes
 import re
@@ -26,6 +27,9 @@ import hmac
 import hashlib
 import subprocess
 import shutil
+import tempfile
+import collections
+import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 # -------------------------------------------------------------
@@ -101,7 +105,6 @@ def _resolve_dns_udp(domain, dns_ip="8.8.8.8", timeout=1.5):
 def _resolve_dns_doh(domain, timeout=2.0):
     """Phân giải tên miền qua Cloudflare DoH (DNS over HTTPS) bằng IP thuần 1.1.1.1"""
     try:
-        import urllib.request
         import ssl
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -155,9 +158,6 @@ try:
 except ImportError:
     YTDLP_AVAILABLE = False
 
-import collections
-import threading
-
 PORT = int(os.environ.get("PORT", 5005))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MUSIC_DIR = os.path.join(BASE_DIR, "music")
@@ -199,6 +199,8 @@ def load_server_config():
                 SERVER_CONFIG["search_priority"] = data["search_priority"]
             if "enable_cache" in data and not os.environ.get("ENABLE_MUSIC_CACHE"):
                 SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
+            if "enable_lyrics" in data and not os.environ.get("ENABLE_MUSIC_LYRICS"):
+                SERVER_CONFIG["enable_lyrics"] = bool(data["enable_lyrics"])
     except Exception as e:
         print(f"[Config] Không thể đọc server_config.json: {e}")
 
@@ -240,7 +242,18 @@ def get_ffmpeg_readrate_args(ffmpeg_bin):
 
 
 def apply_ydl_cookies(ydl_opts):
-    """Nạp cookies.txt tùy chọn nếu deploy cloud cần vượt kiểm tra bot YouTube"""
+    """Nạp cookies YouTube từ biến môi trường YTDLP_COOKIES_DATA hoặc file cookies.txt"""
+    cookies_data = os.environ.get("YTDLP_COOKIES_DATA", "").strip()
+    if cookies_data:
+        tmp_cookies = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+        try:
+            with open(tmp_cookies, "w", encoding="utf-8") as f:
+                f.write(cookies_data + "\n")
+            ydl_opts["cookiefile"] = tmp_cookies
+            return ydl_opts
+        except Exception as e:
+            print(f"[Cookies] Không thể ghi file cookie tạm: {e}")
+
     cookies_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if not cookies_path:
         default_cookies = os.path.join(BASE_DIR, "cookies.txt")
@@ -361,7 +374,7 @@ def remove_accents(input_str):
 
 
 def sanitize_filename(name):
-    """Tạo tên file an toàn trên Windows"""
+    """Tạo tên file an toàn trên Windows/Linux"""
     return "".join(c for c in name if c.isalnum() or c in (' ', '-', '_', '.')).strip()
 
 
@@ -380,7 +393,6 @@ def search_local_music(song_name, artist_name=""):
         f_norm = remove_accents(os.path.splitext(f)[0])
         score = 0
         
-        # Khớp chính xác hoặc chứa tên bài hát
         if song_norm and song_norm in f_norm:
             score += 10
         if artist_norm and artist_norm in f_norm:
@@ -403,7 +415,7 @@ def search_local_music(song_name, artist_name=""):
 # 4. Chuẩn hóa tên bài hát, Lyrics Online (LRCLib) & Upstream Server
 # -------------------------------------------------------------
 class _QuietYdlLogger:
-    """Bộ lọc log yt-dlp để bỏ qua thông báo VIP ồn ào"""
+    """Bộ lọc log yt-dlp để bỏ qua thông báo VIP/DRM ồn ào"""
     def debug(self, msg):
         pass
 
@@ -578,7 +590,7 @@ def search_upstream_server(song, artist="", source="auto"):
 
 
 # -------------------------------------------------------------
-# 5. Tìm kiếm Nhạc Việt Online Miễn Phí (Zing MP3 Non-VIP, SoundCloud, YouTube)
+# 5. Tìm kiếm Nhạc Online Miễn Phí (Zing MP3 Non-VIP, SoundCloud, YouTube)
 # -------------------------------------------------------------
 def search_online_vietnamese(query, artist=""):
     """Tìm bài hát trên Zing MP3 (gợi ý ac.mp3.zing.vn + trích xuất yt-dlp với bài không phải VIP)"""
@@ -629,7 +641,7 @@ def search_online_vietnamese(query, artist=""):
 
 
 def search_soundcloud(query, artist=""):
-    """Tìm kiếm & lấy stream nhạc Việt miễn phí từ SoundCloud qua yt-dlp"""
+    """Tìm kiếm & lấy stream nhạc miễn phí từ SoundCloud qua yt-dlp (tự bỏ qua bài dính DRM Go+)"""
     if not YTDLP_AVAILABLE:
         return None, None, None, None
 
@@ -641,16 +653,29 @@ def search_soundcloud(query, artist=""):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'ignoreerrors': True,  # Bỏ qua các bản SoundCloud Go+ dính DRM thay vì làm ngắt toàn bộ tìm kiếm
         'logger': _QuietYdlLogger(),
         'extract_flat': False,
         'socket_timeout': 12,
     }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"scsearch3:{search_query}", download=False)
-        entries = [e for e in (info.get('entries') or []) if e and e.get('url')]
-        if entries:
+    queries_to_try = [f"scsearch8:{search_query}"]
+    if not artist:
+        queries_to_try.append(f"scsearch5:{search_query} cover")
+
+    for sc_query in queries_to_try:
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(sc_query, download=False)
+            if not info:
+                continue
+            entries = [
+                e for e in (info.get('entries') or [])
+                if isinstance(e, dict) and e.get('url') and not e.get('drm')
+            ]
+            if not entries:
+                continue
+
             # Ưu tiên bản full (>= 45s) và khớp tên bài hát; tránh snippet preview ngắn 30s
             chosen = None
             for e in entries:
@@ -671,8 +696,8 @@ def search_soundcloud(query, artist=""):
             safe_title = sanitize_filename(title)
             print(f"[SoundCloud] Tìm thấy bài hát: {title} ({uploader})")
             return audio_url, title, safe_title, uploader
-    except Exception as e:
-        print(f"[SoundCloud] Lỗi tìm kiếm yt-dlp: {e}")
+        except Exception as e:
+            print(f"[SoundCloud] Lỗi tìm kiếm ({sc_query}): {e}")
 
     return None, None, None, None
 
@@ -692,8 +717,8 @@ def search_youtube(query, artist=""):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'ignoreerrors': True,
         'logger': _QuietYdlLogger(),
-        'default_search': 'ytsearch1',
         'extract_flat': False,
         'socket_timeout': 10,
     })
@@ -707,9 +732,13 @@ def search_youtube(query, artist=""):
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch1:{search_query}", download=False)
-            if 'entries' in info and len(info['entries']) > 0:
-                entry = info['entries'][0]
+            info = ydl.extract_info(f"ytsearch3:{search_query}", download=False)
+            entries = [
+                e for e in ((info or {}).get('entries') or [])
+                if isinstance(e, dict) and e.get('url')
+            ]
+            if entries:
+                entry = entries[0]
                 audio_url = entry.get('url')
                 title = entry.get('title', query)
                 uploader = entry.get('uploader') or artist or "YouTube"
@@ -809,11 +838,14 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             SERVER_CONFIG["search_priority"] = data["search_priority"]
         if "enable_cache" in data:
             SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
+        if "enable_lyrics" in data:
+            SERVER_CONFIG["enable_lyrics"] = bool(data["enable_lyrics"])
 
         save_server_config()
         print(
             f"[Config] Đã cập nhật: priority={SERVER_CONFIG['search_priority']}, "
-            f"cache={SERVER_CONFIG['enable_cache']}, upstream='{SERVER_CONFIG['online_server_url']}'"
+            f"cache={SERVER_CONFIG['enable_cache']}, lyrics={SERVER_CONFIG['enable_lyrics']}, "
+            f"upstream='{SERVER_CONFIG['online_server_url']}'"
         )
         self.send_json({"success": True, "config": SERVER_CONFIG})
 
@@ -824,8 +856,12 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             self.send_json({"success": False, "message": "Missing question 'q'"}, 400)
             return
 
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            self.send_json({"success": False, "message": "GEMINI_API_KEY chưa được cấu hình"}, 500)
+            return
+
         print(f"\n[Gemini AI] Nhận câu hỏi: '{q}' (Model: {model})")
-        api_key = os.environ.get("GEMINI_API_KEY", "")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         payload = {
             "contents": [{"parts": [{"text": q}]}],
@@ -944,7 +980,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 })
                 return True
 
-            # Nguồn 3: SoundCloud (miễn phí, nhạc Việt/Remix/Acoustic rất đầy đủ)
+            # Nguồn 3: SoundCloud (miễn phí, tự động bỏ qua các bài DRM Go+)
             if YTDLP_AVAILABLE:
                 sc_url, sc_title, sc_safe, sc_artist = search_soundcloud(song, artist)
                 if sc_url:
@@ -1041,7 +1077,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             self.serve_file(file_path, "audio/mpeg")
             return
 
-        print(f"[Local Audio] '{filename}' không phải định dạng MP3 chuẩn -> transcode trực tiếp sang MP3 128kbps cho ESP32")
+        print(f"[Local Audio] '{filename}' không phải định dạng MP3 chuẩn -> transcode trực tiếp sang MP3 cho ESP32")
         self.stream_via_ffmpeg_transcode(file_path, title="", enable_cache=False)
 
     def _throttle_stream(self, start_time, total_sent, burst_bytes=24576):
@@ -1296,8 +1332,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         upstream_display = SERVER_CONFIG.get("online_server_url") or "(Chưa cài - dùng nguồn miễn phí tích hợp)"
         priority_display = "Ưu tiên Online trước → Fallback Local" if SERVER_CONFIG.get("search_priority") != "local_first" else "Ưu tiên Local trước → Fallback Online"
         cache_enabled = bool(SERVER_CONFIG.get("enable_cache", False))
-
         lyrics_enabled = bool(SERVER_CONFIG.get("enable_lyrics", False))
+        yt_cookies_ready = bool(os.environ.get("YTDLP_COOKIES_DATA", "").strip() or os.path.isfile(os.path.join(BASE_DIR, "cookies.txt")))
+
         html = f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -1355,11 +1392,11 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         <div class="info-card">
             <h3>⚙️ Trạng thái dịch vụ nguồn nhạc:</h3>
             <ul>
-                <li>SoundCloud Miễn phí (yt-dlp + FFmpeg MP3):
+                <li>SoundCloud Miễn phí (yt-dlp + Tự lọc bỏ DRM Go+):
                     <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
                 </li>
-                <li>YouTube / YouTube Music (yt-dlp + FFmpeg + DNS Patch):
-                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
+                <li>YouTube / YouTube Music (yt-dlp + Cookies Env):
+                    <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT (Có Cookies)' if yt_cookies_ready else ('ĐÃ BẬT (Chưa nạp Cookies)' if YTDLP_AVAILABLE else 'CHƯA CÀI')}</span>
                 </li>
                 <li>Zing MP3 (bài miễn phí không VIP qua yt-dlp):
                     <span class="feature-tag {'tag-active' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'tag-inactive'}">{'ĐÃ BẬT' if (REQUESTS_AVAILABLE and YTDLP_AVAILABLE) else 'CHƯA CÀI'}</span>
@@ -1382,7 +1419,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
         <div class="info-card">
             <h3>🔍 Thử nghiệm tìm kiếm bài hát:</h3>
-            <input type="text" id="songInput" placeholder="Nhập tên bài hát (VD: Cắt Đôi Nỗi Sầu, Tuyết trên phố)...">
+            <input type="text" id="songInput" placeholder="Nhập tên bài hát (VD: Cắt Đôi Nỗi Sầu, Memories)...">
             <button onclick="testSearch()">Tìm kiếm</button>
             <div id="testResult">Kết quả kiểm tra API sẽ hiển thị ở đây...</div>
         </div>
