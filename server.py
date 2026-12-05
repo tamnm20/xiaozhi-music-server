@@ -1033,34 +1033,65 @@ def search_jiosaavn_split(query, artist=""):
 def search_zing_candidates(query, artist=""):
     """Lấy danh sách gợi ý bài hát từ Zing MP3 và phân tách thành (bản_chuẩn, bản_remix_cover)"""
     if not REQUESTS_AVAILABLE or not YTDLP_AVAILABLE:
+        print("[ZingMP3] Bỏ qua Zing MP3 (thiếu thư viện requests hoặc yt-dlp).")
         return [], []
 
     search_query = f"{query} {artist}".strip()
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Referer': 'https://zingmp3.vn/'
-        }
-        url = f"http://ac.mp3.zing.vn/complete?type=song&num=8&query={urllib.parse.quote(search_query)}"
-        resp = requests.get(url, headers=headers, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get('data') and len(data['data']) > 0:
-                song_list = data['data'][0].get('song', [])
-                standard_list = []
-                derivative_list = []
-                for song in song_list:
-                    if not song.get('id'):
-                        continue
-                    title = song.get('name', query)
-                    if is_derivative_version(query, artist, title):
-                        derivative_list.append(song)
-                    else:
-                        standard_list.append(song)
-                return standard_list, derivative_list
-    except Exception as e:
-        print(f"[ZingMP3] Lỗi tìm kiếm gợi ý: {e}")
-    return [], []
+    print(f"[ZingMP3] Đang tìm kiếm trên Zing MP3: '{search_query}'...")
+
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://zingmp3.vn/'
+    }
+
+    # ac.mp3.zing.vn thường trả rỗng nếu ghép cả tên bài + ca sĩ dài, nên thử cả query gốc nếu cần
+    queries_to_try = [search_query]
+    if artist and query.strip() and query.strip().lower() != search_query.lower():
+        queries_to_try.append(query.strip())
+
+    song_list = []
+    for q_try in queries_to_try:
+        for scheme in ("http", "https"):
+            try:
+                url = f"{scheme}://ac.mp3.zing.vn/complete?type=song&num=10&query={urllib.parse.quote(q_try)}"
+                resp = requests.get(url, headers=headers, timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get('data') and len(data['data']) > 0:
+                        found = data['data'][0].get('song') or []
+                        if found:
+                            song_list = found
+                            break
+            except Exception as e:
+                print(f"[ZingMP3] Lỗi gọi API gợi ý ({scheme}): {e}")
+        if song_list:
+            break
+
+    if not song_list:
+        print(f"[ZingMP3] Không tìm thấy gợi ý nào cho '{search_query}'.")
+        return [], []
+
+    artist_norm = remove_accents(artist)
+    if artist_norm:
+        song_list = sorted(
+            song_list,
+            key=lambda s: 1 if artist_norm in remove_accents(str(s.get('artist', ''))) else 0,
+            reverse=True,
+        )
+
+    standard_list = []
+    derivative_list = []
+    for song in song_list:
+        if not song.get('id'):
+            continue
+        title = song.get('name', query)
+        if is_derivative_version(query, artist, title):
+            derivative_list.append(song)
+        else:
+            standard_list.append(song)
+
+    print(f"[ZingMP3] Tìm thấy {len(standard_list)} bản chuẩn, {len(derivative_list)} bản remix/cover.")
+    return standard_list, derivative_list
 
 
 def resolve_zing_song_list(song_list, query, artist=""):
@@ -1095,44 +1126,50 @@ def resolve_zing_song_list(song_list, query, artist=""):
                 }
         except Exception:
             print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử bài kế tiếp...")
+    print("[ZingMP3] Không lấy được luồng miễn phí (các kết quả đều yêu cầu VIP hoặc bị chặn).")
     return None
 
 
 def _parse_nct_search_html(page_html, query, artist=""):
-    """Trích xuất danh sách bài hát từ HTML tìm kiếm Nhạc Của Tui (NCT)"""
+    """Trích xuất danh sách bài hát từ HTML/JSON tìm kiếm Nhạc Của Tui (hỗ trợ cả link tương đối /bai-hat/...)"""
     standard_list = []
     derivative_list = []
     seen_urls = set()
 
-    # Khớp thẻ <a href="https://www.nhaccuatui.com/bai-hat/ten-bai-hat.key.html" title="Tên bài hát - Ca sĩ">
-    pattern = re.compile(
-        r'<a[^>]+href=["\'](https?://(?:www\.|m\.)?nhaccuatui\.com/bai-hat/[^"\']+\.html)["\'][^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for m in pattern.finditer(page_html or ""):
-        raw_url = m.group(1).replace("://m.nhaccuatui.com/", "://www.nhaccuatui.com/")
-        if raw_url in seen_urls:
-            continue
-        inner = re.sub(r'<[^>]+>', ' ', m.group(2))
-        inner = html_lib.unescape(re.sub(r'\s+', ' ', inner)).strip()
-        if not inner or len(inner) < 2:
-            continue
-
-        title_attr_m = re.search(r'title=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
-        full_label = html_lib.unescape(title_attr_m.group(1)).strip() if title_attr_m else inner
-        if " - " in full_label:
-            song_title, song_artist = full_label.split(" - ", 1)
+    def _add_candidate(raw_href, raw_label, raw_artist=""):
+        if not raw_href:
+            return
+        href = raw_href.strip()
+        if href.startswith("/"):
+            full_url = "https://www.nhaccuatui.com" + href
+        elif href.startswith(("http://", "https://")):
+            full_url = re.sub(r'^https?://(?:www\.|m\.)?nhaccuatui\.com/', 'https://www.nhaccuatui.com/', href, flags=re.IGNORECASE)
         else:
-            song_title, song_artist = inner, artist or "NhacCuaTui"
+            return
+        full_url = full_url.split("?")[0].split("#")[0]
+        if full_url in seen_urls or "/bai-hat/" not in full_url:
+            return
+
+        label = html_lib.unescape(re.sub(r'\s+', ' ', raw_label or "")).strip()
+        if not label or len(label) < 2:
+            return
+
+        if raw_artist:
+            song_title = label
+            song_artist = html_lib.unescape(raw_artist).strip()
+        elif " - " in label:
+            song_title, song_artist = label.split(" - ", 1)
+        else:
+            song_title, song_artist = label, artist or "NhacCuaTui"
 
         song_title = song_title.strip()
         song_artist = song_artist.strip() or artist or "NhacCuaTui"
         if not is_title_match(query, song_title):
-            continue
+            return
 
-        seen_urls.add(raw_url)
+        seen_urls.add(full_url)
         item = {
-            "url": raw_url,
+            "url": full_url,
             "name": song_title,
             "artist": song_artist,
         }
@@ -1141,33 +1178,72 @@ def _parse_nct_search_html(page_html, query, artist=""):
         else:
             standard_list.append(item)
 
+    # 1. Quét thẻ <a> chứa link bài hát (cả dạng tuyệt đối https://www.nhaccuatui.com/bai-hat/... lẫn tương đối /bai-hat/...)
+    pattern = re.compile(
+        r'<a[^>]+href=["\']((?:https?://(?:www\.|m\.)?nhaccuatui\.com)?/bai-hat/[^"\'\s<>]+\.html)["\'][^>]*>(.*?)</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(page_html or ""):
+        raw_href = m.group(1)
+        inner = re.sub(r'<[^>]+>', ' ', m.group(2))
+        inner = html_lib.unescape(re.sub(r'\s+', ' ', inner)).strip()
+        title_attr_m = re.search(r'title=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
+        full_label = html_lib.unescape(title_attr_m.group(1)).strip() if title_attr_m else inner
+        _add_candidate(raw_href, full_label)
+
+    # 2. Quét thêm dữ liệu JSON nhúng trong trang (nếu NCT render danh sách qua script)
+    if not standard_list and not derivative_list and page_html:
+        json_link_pat = re.compile(
+            r'["\']((?:https?:\\?/\\?/(?:www\.|m\.)?nhaccuatui\.com)?\\?/bai-hat\\?/[^"\'\\]+\.html)["\']',
+            re.IGNORECASE,
+        )
+        for jm in json_link_pat.finditer(page_html):
+            clean_href = jm.group(1).replace("\\/", "/")
+            slug = clean_href.rsplit("/", 1)[-1].split(".")[0].replace("-", " ")
+            _add_candidate(clean_href, slug)
+
+    artist_norm = remove_accents(artist)
+    if artist_norm:
+        standard_list.sort(key=lambda x: 1 if artist_norm in remove_accents(x["artist"]) else 0, reverse=True)
+        derivative_list.sort(key=lambda x: 1 if artist_norm in remove_accents(x["artist"]) else 0, reverse=True)
+
     return standard_list, derivative_list
 
 
 def search_nct_candidates(query, artist=""):
     """Tìm danh sách bài hát trên Nhạc Của Tui (NCT) và phân tách (bản_chuẩn, bản_remix_cover)"""
     if not REQUESTS_AVAILABLE:
+        print("[NCT] Bỏ qua Nhạc Của Tui (thiếu thư viện requests).")
         return [], []
 
     search_query = f"{query} {artist}".strip()
+    print(f"[NCT] Đang tìm kiếm trên Nhạc Của Tui: '{search_query}'...")
+
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": "https://www.nhaccuatui.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
     }
-    search_urls = [
-        f"https://www.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(search_query)}",
-        f"https://m.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(search_query)}",
-    ]
-    for s_url in search_urls:
+
+    queries_to_try = [search_query]
+    if artist and query.strip() and query.strip().lower() != search_query.lower():
+        queries_to_try.append(query.strip())
+
+    # Chỉ dùng www.nhaccuatui.com (tránh m.nhaccuatui.com vì chứng chỉ SSL bị lỗi Hostname mismatch)
+    for q_try in queries_to_try:
+        s_url = f"https://www.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(q_try)}"
         try:
-            resp = requests.get(s_url, headers=headers, timeout=5)
+            resp = requests.get(s_url, headers=headers, timeout=6)
             if resp.status_code == 200 and resp.text:
                 std_list, deriv_list = _parse_nct_search_html(resp.text, query, artist)
                 if std_list or deriv_list:
+                    print(f"[NCT] Tìm thấy {len(std_list)} bản chuẩn, {len(deriv_list)} bản remix/cover.")
                     return std_list, deriv_list
         except Exception as e:
             print(f"[NCT] Lỗi tìm kiếm ({s_url}): {e}")
+
+    print(f"[NCT] Không tìm thấy bài hát phù hợp cho '{search_query}'.")
     return [], []
 
 
@@ -1198,7 +1274,7 @@ def resolve_nct_song_list(song_list, query, artist=""):
         return None
 
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": "https://www.nhaccuatui.com/",
     }
     ydl_opts = {
@@ -1247,6 +1323,7 @@ def resolve_nct_song_list(song_list, query, artist=""):
             }
         print(f"[NCT] '{song_title}' yêu cầu VIP hoặc chưa có luồng miễn phí, thử bài kế tiếp...")
 
+    print("[NCT] Không lấy được luồng miễn phí từ các kết quả Nhạc Của Tui.")
     return None
 
 
