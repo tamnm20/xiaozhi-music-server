@@ -922,56 +922,190 @@ def search_soundcloud_cover_fallback(query, artist=""):
     return None
 
 
-_YT_BOT_BLOCKED_UNTIL = 0.0
+_PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.moomoo.me",
+    "https://piped-api.garudalinux.org",
+]
+
+_INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.privacyredirect.com",
+    "https://yt.artemislena.eu",
+]
+
+
+def _resolve_single_yt_via_public_apis(vid, fallback_title="", fallback_uploader="YouTube"):
+    """
+    Lấy trực tiếp URL audio stream cho DUY NHẤT 1 videoId qua Piped / Invidious API công khai
+    (không cần cookie, không quét cả danh sách dài để tránh cộng dồn timeout).
+    """
+    if not REQUESTS_AVAILABLE or not vid:
+        return None
+
+    custom_piped = os.environ.get("PIPED_API_URL", "").strip().rstrip("/")
+    custom_inv = os.environ.get("INVIDIOUS_API_URL", "").strip().rstrip("/")
+    piped_list = ([custom_piped] if custom_piped else []) + _PIPED_INSTANCES
+    inv_list = ([custom_inv] if custom_inv else []) + _INVIDIOUS_INSTANCES
+
+    ua_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+
+    # 1. Thử Piped API cho 1 videoId
+    for base in piped_list[:4]:
+        try:
+            sr = requests.get(f"{base}/streams/{vid}", headers=ua_headers, timeout=3.0)
+            if sr.status_code != 200:
+                continue
+            sdata = sr.json() or {}
+            astreams = [
+                a for a in (sdata.get("audioStreams") or [])
+                if isinstance(a, dict) and a.get("url") and not a.get("videoOnly")
+            ]
+            if not astreams:
+                continue
+            astreams.sort(
+                key=lambda a: (1 if "mp4" in str(a.get("mimeType", "")) else 0, a.get("bitrate") or 0),
+                reverse=True,
+            )
+            stream_u = astreams[0]["url"]
+            remember_stream_headers(stream_u, {"User-Agent": ua_headers["User-Agent"]})
+            title = sdata.get("title") or fallback_title
+            uploader = sdata.get("uploader") or fallback_uploader
+            print(f"[YouTube/Piped] Lấy thành công stream: {title}")
+            return {
+                "audio_url": stream_u,
+                "title": title,
+                "safe_title": sanitize_filename(title),
+                "artist": uploader,
+            }
+        except Exception:
+            continue
+
+    # 2. Thử Invidious API cho 1 videoId
+    for base in inv_list[:4]:
+        try:
+            vr = requests.get(f"{base}/api/v1/videos/{vid}", headers=ua_headers, timeout=3.0)
+            if vr.status_code != 200:
+                continue
+            vdata = vr.json() or {}
+            afmts = [
+                f for f in (vdata.get("adaptiveFormats") or [])
+                if isinstance(f, dict) and str(f.get("type", "")).startswith("audio/") and f.get("url")
+            ]
+            if not afmts:
+                continue
+            afmts.sort(
+                key=lambda f: (1 if "audio/mp4" in str(f.get("type", "")) else 0, int(f.get("bitrate") or 0)),
+                reverse=True,
+            )
+            stream_u = afmts[0]["url"]
+            remember_stream_headers(stream_u, {"User-Agent": ua_headers["User-Agent"]})
+            title = vdata.get("title") or fallback_title
+            uploader = vdata.get("author") or fallback_uploader
+            print(f"[YouTube/Invidious] Lấy thành công stream: {title}")
+            return {
+                "audio_url": stream_u,
+                "title": title,
+                "safe_title": sanitize_filename(title),
+                "artist": uploader,
+            }
+        except Exception:
+            continue
+
+    print(f"[YouTube] Không lấy được luồng cho videoId={vid} từ Piped/Invidious -> chuyển sang nguồn kế tiếp.")
+    return None
+
+
+def _search_youtube_api_fallback(query, artist=""):
+    """Dự phòng tìm kiếm bằng Piped/Invidious nếu yt-dlp không lấy được danh sách videoId"""
+    if not REQUESTS_AVAILABLE:
+        return None, None
+
+    custom_piped = os.environ.get("PIPED_API_URL", "").strip().rstrip("/")
+    piped_list = ([custom_piped] if custom_piped else []) + _PIPED_INSTANCES
+    search_query = f"{query} {artist}".strip()
+    ua_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+    }
+
+    for base in piped_list[:3]:
+        try:
+            r = requests.get(
+                f"{base}/search",
+                params={"q": search_query, "filter": "music_songs"},
+                headers=ua_headers,
+                timeout=3.0,
+            )
+            if r.status_code != 200:
+                continue
+            items = (r.json() or {}).get("items") or []
+            std_first = None
+            deriv_first = None
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                url_part = it.get("url") or ""
+                if "/watch?v=" not in url_part:
+                    continue
+                vid = url_part.split("v=")[-1].split("&")[0]
+                title = it.get("title") or query
+                uploader = it.get("uploaderName") or artist or "YouTube"
+                if is_derivative_version(query, artist, title):
+                    if deriv_first is None:
+                        deriv_first = (vid, title, uploader)
+                else:
+                    std_first = (vid, title, uploader)
+                    break
+
+            if std_first:
+                res = _resolve_single_yt_via_public_apis(*std_first)
+                return (res, None) if res else (None, None)
+            if deriv_first:
+                res = _resolve_single_yt_via_public_apis(*deriv_first)
+                return (None, res) if res else (None, None)
+        except Exception:
+            continue
+    return None, None
 
 
 def search_youtube_split(query, artist=""):
     """
-    Tìm nhanh trên YouTube theo 2 bước để không làm timeout ESP32:
-      Bước 1: Lấy danh sách metadata nhẹ (extract_flat) trong ~0.5s và lọc bản chuẩn / bản remix
-      Bước 2: Chỉ giải mã luồng audio cho đúng 1 video ứng viên tốt nhất
+    Tìm danh sách metadata nhẹ (extract_flat) trong ~0.5s, chọn ngay 1 bài chuẩn đầu tiên
+    (hoặc 1 bài remix/cover đầu tiên nếu không có bản chuẩn) và chuyển thẳng sang Piped/Invidious.
     """
-    global _YT_BOT_BLOCKED_UNTIL
+    search_query = f"{query} {artist}".strip()
+
     if not YTDLP_AVAILABLE:
-        print("[YouTube] yt-dlp chưa được cài đặt.")
-        return None, None
+        return _search_youtube_api_fallback(query, artist)
 
     ydl_logger = _QuietYdlLogger()
-    base_opts = apply_ydl_cookies({
-        'format': 'bestaudio[ext=m4a]/bestaudio/best/18/b',
+    flat_opts = apply_ydl_cookies({
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'ignoreerrors': True,
+        'extract_flat': 'in_playlist',
         'logger': ydl_logger,
         'socket_timeout': 5,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android_vr', 'tv', 'web'],
-            }
-        },
     })
 
-    if time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
-        print("[YouTube] Đang tạm bỏ qua YouTube (chờ cập nhật cookies mới), chuyển nhanh sang nguồn kế tiếp...")
-        return None, None
-
-    search_query = f"{query} {artist}".strip()
     print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
-
-    # Bước 1: Tìm danh sách video nhanh bằng extract_flat (không tải player JS cho cả 6 video)
-    flat_opts = dict(base_opts)
-    flat_opts['extract_flat'] = 'in_playlist'
 
     standard_candidates = []
     derivative_candidates = []
 
     try:
         with yt_dlp.YoutubeDL(flat_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch6:{search_query}", download=False)
+            info = ydl.extract_info(f"ytsearch5:{search_query}", download=False)
         raw_entries = [
             e for e in ((info or {}).get('entries') or [])
-            if isinstance(e, dict) and (e.get('id') or e.get('url'))
+            if isinstance(e, dict) and e.get('id')
         ]
         for e in raw_entries:
             title = e.get('title') or ''
@@ -983,72 +1117,27 @@ def search_youtube_split(query, artist=""):
         print(f"[YouTube] Lỗi tìm danh sách video: {e}")
 
     if not standard_candidates and not derivative_candidates:
-        reason = ydl_logger.last_error or "Không có kết quả trả về"
-        print(f"[YouTube] Không tìm thấy video phù hợp ({reason})")
-        return None, None
+        return _search_youtube_api_fallback(query, artist)
 
-    # Bước 2: Chỉ trích xuất stream audio thật cho đúng 1 ứng viên được chọn
-    resolve_opts = dict(base_opts)
-    resolve_opts['extract_flat'] = False
+    # Chọn ngay 1 bài chuẩn tốt nhất đầu tiên (ưu tiên khớp tên & thời lượng >= 45s)
+    best_std = _pick_best_entry(standard_candidates, query)
+    if best_std and best_std.get('id'):
+        vid = best_std['id']
+        title = best_std.get('title') or query
+        uploader = best_std.get('uploader') or artist or "YouTube"
+        print(f"[YouTube] Chọn bài chuẩn đầu tiên: '{title}' (id={vid}) -> lấy link qua Piped/Invidious...")
+        res = _resolve_single_yt_via_public_apis(vid, fallback_title=title, fallback_uploader=uploader)
+        return (res, None) if res else (None, None)
 
-    def resolve_one_yt(candidate):
-        if not candidate:
-            return None
-        vid = candidate.get('id')
-        watch_url = f"https://www.youtube.com/watch?v={vid}" if vid else candidate.get('url')
-        if not watch_url:
-            return None
-        ydl_logger.last_error = ""
-        try:
-            with yt_dlp.YoutubeDL(resolve_opts) as ydl:
-                detail = ydl.extract_info(watch_url, download=False)
-            if isinstance(detail, dict) and detail.get('url'):
-                stream_u = detail.get('url')
-                remember_stream_headers(stream_u, detail.get('http_headers'))
-                title = detail.get('title') or candidate.get('title') or query
-                uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
-                return {
-                    "audio_url": stream_u,
-                    "title": title,
-                    "safe_title": sanitize_filename(title),
-                    "artist": uploader,
-                }
-        except Exception as e:
-            ydl_logger.last_error = str(e)
-
-        err_msg = ydl_logger.last_error or "Không trích xuất được luồng audio"
-        if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
-            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
-            if "cookiefile" not in base_opts:
-                print("[YouTube] IP bị YouTube chặn bot (thiếu cookies) -> tạm bỏ qua YouTube 30 phút.")
-            else:
-                print("[YouTube] Cookies hiện tại đã hết hạn hoặc bị YouTube từ chối -> tạm bỏ qua YouTube 30 phút.")
-            return "BOT_BLOCKED"
-        print(f"[YouTube] Bỏ qua video '{candidate.get('title', '')}': {err_msg}")
-        return None
-
-    ordered_std = sorted(
-        standard_candidates,
-        key=lambda e: (
-            1 if (is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45) else 0,
-            1 if (e.get('duration') or 0) >= 45 else 0,
-        ),
-        reverse=True,
-    )
-    for cand in ordered_std[:3]:
-        std_res = resolve_one_yt(cand)
-        if std_res == "BOT_BLOCKED":
-            return None, None
-        if isinstance(std_res, dict):
-            print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
-            return std_res, None
-
-    if not ordered_std and derivative_candidates:
-        deriv_pick = _pick_best_entry(derivative_candidates, query)
-        deriv_res = resolve_one_yt(deriv_pick)
-        if isinstance(deriv_res, dict):
-            print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
-            return None, deriv_res
+    # Nếu hoàn toàn không có bản chuẩn, chọn 1 bài remix/cover đầu tiên làm dự phòng vòng 2
+    best_deriv = _pick_best_entry(derivative_candidates, query)
+    if best_deriv and best_deriv.get('id'):
+        vid = best_deriv['id']
+        title = best_deriv.get('title') or query
+        uploader = best_deriv.get('uploader') or artist or "YouTube"
+        print(f"[YouTube] Chỉ thấy bản remix/cover đầu tiên: '{title}' (id={vid}) -> giữ dự phòng vòng 2...")
+        res = _resolve_single_yt_via_public_apis(vid, fallback_title=title, fallback_uploader=uploader)
+        return (None, res) if res else (None, None)
 
     return None, None
 
