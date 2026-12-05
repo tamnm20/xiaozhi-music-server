@@ -2,15 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 XiaoZhi Dedicated Music Server (Server Nhạc Chuyên Dụng Cho ESP32 XiaoZhi)
-Hỗ trợ chế độ kết hợp Online-first -> Fallback Local:
-  1. Upstream Online Music Server (/stream_pcm bên ngoài nếu được cấu hình)
-  2. Zing MP3 (bài không VIP qua ac.mp3.zing.vn + yt-dlp)
-  3. SoundCloud miễn phí (yt-dlp scsearch8 + tự bỏ qua bài DRM Go+ + FFmpeg transcode MP3)
-  4. YouTube / YouTube Music (yt-dlp ytsearch3 + hỗ trợ cookies qua biến môi trường + FFmpeg transcode MP3)
-  5. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
-  6. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache ./lyrics
-  7. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
-  8. Tối ưu chạy Cloud (Render Docker Free) & Web Dashboard cấu hình trực tiếp
+Hỗ trợ chế độ kết hợp Online-first -> Fallback Local & Tìm bản chuẩn trước Remix/Cover:
+  1. Tìm kiếm 2 vòng thông minh:
+     - Vòng 1: Quét toàn bộ các nguồn Online theo thứ tự ưu tiên để tìm BẢN CHUẨN (gốc)
+     - Vòng 2: Nếu không nguồn nào có bản chuẩn mới fallback sang bản Remix / Cover / Acoustic
+  2. Cho phép sắp xếp thứ tự ưu tiên & bật/tắt từng nguồn Online trực tiếp trên Web Dashboard
+  3. Hỗ trợ Upstream Online Server, Zing MP3 (non-VIP), SoundCloud (lọc bỏ DRM Go+), YouTube (Cookies Env)
+  4. Kho nhạc cục bộ fallback (thư mục ./music, tự transcode M4A/MP4/WAV/OGG sang MP3)
+  5. Lời bài hát đồng bộ miễn phí từ LRCLib (https://lrclib.net) + cache RAM/đĩa
+  6. Cơ chế DNS Fallback (Google DNS 8.8.8.8, Cloudflare 1.1.1.1, DoH) chống lỗi [Errno 11004]
 """
 
 import os
@@ -164,13 +164,44 @@ MUSIC_DIR = os.path.join(BASE_DIR, "music")
 LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
+ALL_ONLINE_SOURCES = ["upstream", "zingmp3", "soundcloud", "youtube"]
 
 os.makedirs(MUSIC_DIR, exist_ok=True)
 os.makedirs(LYRICS_DIR, exist_ok=True)
 
+
+def _parse_source_list(raw_val, fallback):
+    if isinstance(raw_val, str):
+        items = [x.strip().lower() for x in raw_val.split(",") if x.strip()]
+    elif isinstance(raw_val, list):
+        items = [str(x).strip().lower() for x in raw_val if str(x).strip()]
+    else:
+        items = list(fallback)
+    cleaned = []
+    for item in items:
+        if item in ALL_ONLINE_SOURCES and item not in cleaned:
+            cleaned.append(item)
+    for item in ALL_ONLINE_SOURCES:
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
+def _parse_disabled_sources(raw_val):
+    if isinstance(raw_val, str):
+        items = [x.strip().lower() for x in raw_val.split(",") if x.strip()]
+    elif isinstance(raw_val, list):
+        items = [str(x).strip().lower() for x in raw_val if str(x).strip()]
+    else:
+        items = []
+    return [x for x in dict.fromkeys(items) if x in ALL_ONLINE_SOURCES]
+
+
 SERVER_CONFIG = {
     "online_server_url": os.environ.get("ONLINE_MUSIC_SERVER_URL", "").strip().rstrip("/"),
     "search_priority": os.environ.get("MUSIC_SEARCH_PRIORITY", "online_first").strip().lower(),
+    "source_order": _parse_source_list(os.environ.get("MUSIC_SOURCE_ORDER", ""), ALL_ONLINE_SOURCES),
+    "disabled_sources": _parse_disabled_sources(os.environ.get("MUSIC_DISABLED_SOURCES", "")),
     "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
     "enable_lyrics": os.environ.get("ENABLE_MUSIC_LYRICS", "0").strip().lower() in ("1", "true", "yes"),
 }
@@ -186,7 +217,7 @@ _FFMPEG_READRATE_CAPABLE = None
 
 
 def load_server_config():
-    """Nạp cấu hình ưu tiên Online/Local và server /stream_pcm trực tuyến từ server_config.json"""
+    """Nạp cấu hình ưu tiên Online/Local, thứ tự nguồn và server /stream_pcm trực tuyến từ server_config.json"""
     if not os.path.exists(CONFIG_FILE):
         return
     try:
@@ -197,6 +228,10 @@ def load_server_config():
                 SERVER_CONFIG["online_server_url"] = str(data["online_server_url"] or "").strip().rstrip("/")
             if data.get("search_priority") in ("online_first", "local_first") and not os.environ.get("MUSIC_SEARCH_PRIORITY"):
                 SERVER_CONFIG["search_priority"] = data["search_priority"]
+            if "source_order" in data and not os.environ.get("MUSIC_SOURCE_ORDER"):
+                SERVER_CONFIG["source_order"] = _parse_source_list(data["source_order"], ALL_ONLINE_SOURCES)
+            if "disabled_sources" in data and not os.environ.get("MUSIC_DISABLED_SOURCES"):
+                SERVER_CONFIG["disabled_sources"] = _parse_disabled_sources(data["disabled_sources"])
             if "enable_cache" in data and not os.environ.get("ENABLE_MUSIC_CACHE"):
                 SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
             if "enable_lyrics" in data and not os.environ.get("ENABLE_MUSIC_LYRICS"):
@@ -379,32 +414,83 @@ def sanitize_filename(name):
 
 
 # -------------------------------------------------------------
-# 3. Tìm kiếm Kho nhạc Cục bộ (Local MP3)
+# 3. Nhận diện Phiên bản Chuẩn vs Bản Remix / Cover / Phối lại
+# -------------------------------------------------------------
+_DERIVATIVE_SINGLE_WORDS = (
+    "remix", "cover", "mashup", "nightcore", "speedup", "slowed", "reverb",
+    "karaoke", "instrumental", "beat", "acapella", "acoustic", "lofi",
+    "bootleg", "megamix", "nonstop", "vinahouse", "dj", "mix", "parody",
+    "reaction", "teaser", "trailer", "ringtone"
+)
+
+_DERIVATIVE_PHRASES = (
+    "speed up", "slow down", "pitched up", "pitched down", "lo fi",
+    "8d audio", "bass boosted", "live version", "live session", "live stage",
+    "fanmade", "fan made", "piano version", "guitar version", "violin version",
+    "orchestra version", "hat lai", "phoi lai", "nhac che", "nhac song",
+    "nhac chuong", "lien khuc"
+)
+
+
+def is_derivative_version(query_song, query_artist, candidate_title):
+    """
+    Trả về True nếu candidate_title là bản remix/cover/speedup/live/karaoke/beat...
+    (trừ khi chính người dùng đã gõ từ khóa đó trong câu yêu cầu).
+    """
+    cand_norm = remove_accents(candidate_title)
+    if not cand_norm:
+        return False
+    req_norm = remove_accents(f"{query_song} {query_artist}")
+
+    for word in _DERIVATIVE_SINGLE_WORDS:
+        if re.search(rf'\b{re.escape(word)}\b', cand_norm):
+            if not re.search(rf'\b{re.escape(word)}\b', req_norm):
+                return True
+
+    for phrase in _DERIVATIVE_PHRASES:
+        if phrase in cand_norm and phrase not in req_norm:
+            return True
+
+    # Nhận diện tag "(Live)" hoặc "[Live]" hoặc "- Live" mà không bắt nhầm từ tiếng Anh như "Live Your Life"
+    if re.search(r'(?:[\(\[\-\|]\s*live\b|\blive\s*(?:at|in|from|on|performance|concert)\b)', cand_norm):
+        if not re.search(r'\blive\b', req_norm):
+            return True
+
+    return False
+
+
+# -------------------------------------------------------------
+# 4. Tìm kiếm Kho nhạc Cục bộ (Local MP3)
 # -------------------------------------------------------------
 def search_local_music(song_name, artist_name=""):
-    """Tìm kiếm bài hát trong thư mục local music/"""
+    """Tìm kiếm bài hát trong thư mục local music/ (ưu tiên bản chuẩn trước remix/cover)"""
     song_norm = remove_accents(song_name)
     artist_norm = remove_accents(artist_name)
-    
+
     candidates = []
     for f in os.listdir(MUSIC_DIR):
         if not f.lower().endswith(LOCAL_AUDIO_EXTENSIONS):
             continue
-        f_norm = remove_accents(os.path.splitext(f)[0])
+        stem = os.path.splitext(f)[0]
+        f_norm = remove_accents(stem)
         score = 0
-        
+
         if song_norm and song_norm in f_norm:
             score += 10
         if artist_norm and artist_norm in f_norm:
             score += 5
-            
+
         words = song_norm.split()
         matched_words = sum(1 for w in words if len(w) > 1 and w in f_norm)
         score += matched_words
-        
+
         if score > 0:
+            is_deriv = is_derivative_version(song_name, artist_name, stem)
+            # Ưu tiên bản chuẩn (+20 điểm) trước bản remix/cover
+            if not is_deriv:
+                score += 20
             candidates.append((score, f))
-            
+
     if candidates:
         candidates.sort(key=lambda x: x[0], reverse=True)
         return candidates[0][1]
@@ -412,7 +498,7 @@ def search_local_music(song_name, artist_name=""):
 
 
 # -------------------------------------------------------------
-# 4. Chuẩn hóa tên bài hát, Lyrics Online (LRCLib) & Upstream Server
+# 5. Chuẩn hóa tên bài hát, Lyrics Online (LRCLib) & Upstream Server
 # -------------------------------------------------------------
 class _QuietYdlLogger:
     """Bộ lọc log yt-dlp để bỏ qua thông báo VIP/DRM ồn ào"""
@@ -590,12 +676,12 @@ def search_upstream_server(song, artist="", source="auto"):
 
 
 # -------------------------------------------------------------
-# 5. Tìm kiếm Nhạc Online Miễn Phí (Zing MP3 Non-VIP, SoundCloud, YouTube)
+# 6. Tìm kiếm Nhạc Online Miễn Phí (Tách riêng bản chuẩn & bản remix/cover)
 # -------------------------------------------------------------
-def search_online_vietnamese(query, artist=""):
-    """Tìm bài hát trên Zing MP3 (gợi ý ac.mp3.zing.vn + trích xuất yt-dlp với bài không phải VIP)"""
+def search_zing_candidates(query, artist=""):
+    """Lấy danh sách gợi ý bài hát từ Zing MP3 và phân tách thành (bản_chuẩn, bản_remix_cover)"""
     if not REQUESTS_AVAILABLE or not YTDLP_AVAILABLE:
-        return None, None, None, None, None
+        return [], []
 
     search_query = f"{query} {artist}".strip()
     try:
@@ -603,47 +689,83 @@ def search_online_vietnamese(query, artist=""):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
             'Referer': 'https://zingmp3.vn/'
         }
-        url = f"http://ac.mp3.zing.vn/complete?type=song&num=5&query={urllib.parse.quote(search_query)}"
+        url = f"http://ac.mp3.zing.vn/complete?type=song&num=8&query={urllib.parse.quote(search_query)}"
         resp = requests.get(url, headers=headers, timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             if data.get('data') and len(data['data']) > 0:
                 song_list = data['data'][0].get('song', [])
-                ydl_opts = {
-                    'format': 'bestaudio/best',
-                    'noplaylist': True,
-                    'quiet': True,
-                    'no_warnings': True,
-                    'logger': _QuietYdlLogger(),
-                    'socket_timeout': 8,
-                }
-                for song in song_list[:3]:
-                    song_id = song.get('id')
-                    song_title = song.get('name', query)
-                    song_artist = song.get('artist', artist or 'V-Pop')
-                    if not song_id:
+                standard_list = []
+                derivative_list = []
+                for song in song_list:
+                    if not song.get('id'):
                         continue
-                    print(f"[ZingMP3] Kiểm tra bài hát: '{song_title}' - {song_artist} (ID: {song_id})")
-                    try:
-                        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                            info = ydl.extract_info(f"https://zingmp3.vn/bai-hat/{song_id}.html", download=False)
-                        stream_url = info.get('url') if info else None
-                        if stream_url:
-                            ext = (info.get('ext') or '').lower()
-                            print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'})!")
-                            return stream_url, f"{song_title} - {song_artist}", song_title, song_artist, ext
-                    except Exception:
-                        print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử nguồn khác...")
+                    title = song.get('name', query)
+                    if is_derivative_version(query, artist, title):
+                        derivative_list.append(song)
+                    else:
+                        standard_list.append(song)
+                return standard_list, derivative_list
     except Exception as e:
-        print(f"[ZingMP3] Lỗi tìm kiếm: {e}")
+        print(f"[ZingMP3] Lỗi tìm kiếm gợi ý: {e}")
+    return [], []
 
-    return None, None, None, None, None
+
+def resolve_zing_song_list(song_list, query, artist=""):
+    """Thử trích xuất stream miễn phí (non-VIP) từ danh sách ứng viên Zing MP3"""
+    if not song_list or not YTDLP_AVAILABLE:
+        return None
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'logger': _QuietYdlLogger(),
+        'socket_timeout': 8,
+    }
+    for song in song_list[:4]:
+        song_id = song.get('id')
+        song_title = song.get('name', query)
+        song_artist = song.get('artist', artist or 'V-Pop')
+        print(f"[ZingMP3] Kiểm tra bài hát: '{song_title}' - {song_artist} (ID: {song_id})")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://zingmp3.vn/bai-hat/{song_id}.html", download=False)
+            stream_url = info.get('url') if info else None
+            if stream_url:
+                ext = (info.get('ext') or '').lower()
+                print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'})!")
+                return {
+                    "stream_url": stream_url,
+                    "song_name": song_title,
+                    "artist_name": song_artist,
+                    "ext": ext,
+                }
+        except Exception:
+            print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử bài kế tiếp...")
+    return None
 
 
-def search_soundcloud(query, artist=""):
-    """Tìm kiếm & lấy stream nhạc miễn phí từ SoundCloud qua yt-dlp (tự bỏ qua bài dính DRM Go+)"""
+def _pick_best_entry(entries, query):
+    """Chọn entry tốt nhất: ưu tiên khớp tên bài + thời lượng >= 45s (tránh preview 30s / Shorts)"""
+    if not entries:
+        return None
+    for e in entries:
+        if is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45:
+            return e
+    for e in entries:
+        if (e.get('duration') or 0) >= 45:
+            return e
+    return entries[0]
+
+
+def search_soundcloud_split(query, artist=""):
+    """
+    Tìm trên SoundCloud (tự lọc bỏ DRM Go+) và tách kết quả thành:
+      (standard_result, derivative_result)
+    """
     if not YTDLP_AVAILABLE:
-        return None, None, None, None
+        return None, None
 
     search_query = f"{query} {artist}".strip()
     print(f"[SoundCloud] Đang tìm kiếm trên SoundCloud: '{search_query}'...")
@@ -653,64 +775,105 @@ def search_soundcloud(query, artist=""):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'ignoreerrors': True,  # Bỏ qua các bản SoundCloud Go+ dính DRM thay vì làm ngắt toàn bộ tìm kiếm
+        'ignoreerrors': True,
         'logger': _QuietYdlLogger(),
         'extract_flat': False,
         'socket_timeout': 12,
     }
 
-    queries_to_try = [f"scsearch8:{search_query}"]
-    if not artist:
-        queries_to_try.append(f"scsearch5:{search_query} cover")
+    standard_entries = []
+    derivative_entries = []
 
-    for sc_query in queries_to_try:
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(sc_query, download=False)
-            if not info:
-                continue
-            entries = [
-                e for e in (info.get('entries') or [])
-                if isinstance(e, dict) and e.get('url') and not e.get('drm')
-            ]
-            if not entries:
-                continue
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"scsearch10:{search_query}", download=False)
+        entries = [
+            e for e in ((info or {}).get('entries') or [])
+            if isinstance(e, dict) and e.get('url') and not e.get('drm')
+        ]
+        for e in entries:
+            title = e.get('title') or ''
+            if is_derivative_version(query, artist, title):
+                derivative_entries.append(e)
+            else:
+                standard_entries.append(e)
+    except Exception as e:
+        print(f"[SoundCloud] Lỗi tìm kiếm: {e}")
 
-            # Ưu tiên bản full (>= 45s) và khớp tên bài hát; tránh snippet preview ngắn 30s
-            chosen = None
-            for e in entries:
-                if is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45:
-                    chosen = e
-                    break
-            if not chosen:
-                for e in entries:
-                    if (e.get('duration') or 0) >= 45:
-                        chosen = e
-                        break
-            if not chosen:
-                chosen = entries[0]
+    def format_sc(entry):
+        if not entry:
+            return None
+        title = entry.get('title') or query
+        uploader = entry.get('uploader') or artist or "SoundCloud"
+        return {
+            "audio_url": entry.get('url'),
+            "title": title,
+            "safe_title": sanitize_filename(title),
+            "artist": uploader,
+        }
 
-            audio_url = chosen.get('url')
+    std_res = format_sc(_pick_best_entry(standard_entries, query))
+    deriv_res = format_sc(_pick_best_entry(derivative_entries, query))
+
+    if std_res:
+        print(f"[SoundCloud] Tìm thấy bản chuẩn: {std_res['title']} ({std_res['artist']})")
+    elif deriv_res:
+        print(f"[SoundCloud] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+
+    return std_res, deriv_res
+
+
+def search_soundcloud_cover_fallback(query, artist=""):
+    """Tìm bổ sung bản cover trên SoundCloud ở vòng 2 nếu vòng 1 chưa có kết quả nào"""
+    if not YTDLP_AVAILABLE or artist:
+        return None
+    search_query = f"{query} cover".strip()
+    print(f"[SoundCloud] Vòng 2 tìm bản cover dự phòng: '{search_query}'...")
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'ignoreerrors': True,
+        'logger': _QuietYdlLogger(),
+        'extract_flat': False,
+        'socket_timeout': 12,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"scsearch5:{search_query}", download=False)
+        entries = [
+            e for e in ((info or {}).get('entries') or [])
+            if isinstance(e, dict) and e.get('url') and not e.get('drm')
+        ]
+        chosen = _pick_best_entry(entries, query)
+        if chosen:
             title = chosen.get('title') or query
-            uploader = chosen.get('uploader') or artist or "SoundCloud"
-            safe_title = sanitize_filename(title)
-            print(f"[SoundCloud] Tìm thấy bài hát: {title} ({uploader})")
-            return audio_url, title, safe_title, uploader
-        except Exception as e:
-            print(f"[SoundCloud] Lỗi tìm kiếm ({sc_query}): {e}")
-
-    return None, None, None, None
+            uploader = chosen.get('uploader') or "SoundCloud"
+            print(f"[SoundCloud] Tìm thấy bản cover: {title} ({uploader})")
+            return {
+                "audio_url": chosen.get('url'),
+                "title": title,
+                "safe_title": sanitize_filename(title),
+                "artist": uploader,
+            }
+    except Exception as e:
+        print(f"[SoundCloud] Lỗi tìm bản cover: {e}")
+    return None
 
 
 _YT_BOT_BLOCKED_UNTIL = 0.0
 
 
-def search_youtube(query, artist=""):
-    """Tìm kiếm và lấy URL audio stream từ YouTube sử dụng yt-dlp (tự bỏ qua nếu IP cloud bị chặn bot)"""
+def search_youtube_split(query, artist=""):
+    """
+    Tìm trên YouTube và tách kết quả thành:
+      (standard_result, derivative_result)
+    """
     global _YT_BOT_BLOCKED_UNTIL
     if not YTDLP_AVAILABLE:
         print("[YouTube] yt-dlp chưa được cài đặt.")
-        return None, None, None, None
+        return None, None
 
     ydl_opts = apply_ydl_cookies({
         'format': 'bestaudio/best',
@@ -724,27 +887,28 @@ def search_youtube(query, artist=""):
     })
 
     if "cookiefile" not in ydl_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
-        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị yêu cầu xác minh bot), chuyển nhanh sang SoundCloud...")
-        return None, None, None, None
+        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị yêu cầu xác minh bot)...")
+        return None, None
 
     search_query = f"{query} {artist}".strip()
     print(f"[YouTube] Đang tìm kiếm trên YouTube: '{search_query}'...")
 
+    standard_entries = []
+    derivative_entries = []
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"ytsearch3:{search_query}", download=False)
-            entries = [
-                e for e in ((info or {}).get('entries') or [])
-                if isinstance(e, dict) and e.get('url')
-            ]
-            if entries:
-                entry = entries[0]
-                audio_url = entry.get('url')
-                title = entry.get('title', query)
-                uploader = entry.get('uploader') or artist or "YouTube"
-                safe_title = sanitize_filename(title)
-                print(f"[YouTube] Tìm thấy bài hát: {title}")
-                return audio_url, title, safe_title, uploader
+            info = ydl.extract_info(f"ytsearch5:{search_query}", download=False)
+        entries = [
+            e for e in ((info or {}).get('entries') or [])
+            if isinstance(e, dict) and e.get('url')
+        ]
+        for e in entries:
+            title = e.get('title') or ''
+            if is_derivative_version(query, artist, title):
+                derivative_entries.append(e)
+            else:
+                standard_entries.append(e)
     except Exception as e:
         err_msg = str(e)
         if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
@@ -753,11 +917,31 @@ def search_youtube(query, artist=""):
         else:
             print(f"[YouTube] Lỗi tìm kiếm yt-dlp: {err_msg}")
 
-    return None, None, None, None
+    def format_yt(entry):
+        if not entry:
+            return None
+        title = entry.get('title') or query
+        uploader = entry.get('uploader') or artist or "YouTube"
+        return {
+            "audio_url": entry.get('url'),
+            "title": title,
+            "safe_title": sanitize_filename(title),
+            "artist": uploader,
+        }
+
+    std_res = format_yt(_pick_best_entry(standard_entries, query))
+    deriv_res = format_yt(_pick_best_entry(derivative_entries, query))
+
+    if std_res:
+        print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
+    elif deriv_res:
+        print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
+
+    return std_res, deriv_res
 
 
 # -------------------------------------------------------------
-# 6. HTTP Server Handler
+# 7. HTTP Server Handler
 # -------------------------------------------------------------
 class MusicServerHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -836,6 +1020,10 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             SERVER_CONFIG["online_server_url"] = str(data["online_server_url"] or "").strip().rstrip("/")
         if data.get("search_priority") in ("online_first", "local_first"):
             SERVER_CONFIG["search_priority"] = data["search_priority"]
+        if "source_order" in data:
+            SERVER_CONFIG["source_order"] = _parse_source_list(data["source_order"], ALL_ONLINE_SOURCES)
+        if "disabled_sources" in data:
+            SERVER_CONFIG["disabled_sources"] = _parse_disabled_sources(data["disabled_sources"])
         if "enable_cache" in data:
             SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
         if "enable_lyrics" in data:
@@ -844,8 +1032,8 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         save_server_config()
         print(
             f"[Config] Đã cập nhật: priority={SERVER_CONFIG['search_priority']}, "
-            f"cache={SERVER_CONFIG['enable_cache']}, lyrics={SERVER_CONFIG['enable_lyrics']}, "
-            f"upstream='{SERVER_CONFIG['online_server_url']}'"
+            f"order={SERVER_CONFIG['source_order']}, disabled={SERVER_CONFIG['disabled_sources']}, "
+            f"cache={SERVER_CONFIG['enable_cache']}, lyrics={SERVER_CONFIG['enable_lyrics']}"
         )
         self.send_json({"success": True, "config": SERVER_CONFIG})
 
@@ -896,8 +1084,19 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             self.send_json({"status": 400, "audio_url": "", "lyric_url": "", "message": "Missing 'song' parameter"}, status_code=400)
             return
 
-        print(f"\n[Request] Nhận yêu cầu: '{song}' - Ca sĩ: '{artist}' (Nguồn: {source}, Ưu tiên: {prefer}, Lyrics: {'BẬT' if include_lyrics else 'TẮT'})")
         base_url = self._get_base_url()
+        configured_order = _parse_source_list(SERVER_CONFIG.get("source_order"), ALL_ONLINE_SOURCES)
+        disabled = set(SERVER_CONFIG.get("disabled_sources") or [])
+        active_sources = [s for s in configured_order if s not in disabled]
+
+        # Nếu client chỉ định rõ ?source=youtube / soundcloud / zingmp3 / upstream -> ưu tiên nguồn đó lên đầu
+        if source in ALL_ONLINE_SOURCES:
+            active_sources = [source] + [s for s in active_sources if s != source]
+
+        print(
+            f"\n[Request] Yêu cầu: '{song}' - Ca sĩ: '{artist}' "
+            f"(Ưu tiên: {prefer}, Thứ tự nguồn: {active_sources}, Lyrics: {'BẬT' if include_lyrics else 'TẮT'})"
+        )
 
         def resolve_lyrics(title_q, artist_q, key_q):
             if not include_lyrics:
@@ -924,95 +1123,179 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             return True
 
         def try_online():
-            yt_tried = False
+            # Bộ đệm giữ các bản remix/cover tìm thấy ở Vòng 1 để dùng ở Vòng 2 mà không phải gọi lại API
+            deferred_payloads = {}
+            zing_deferred_candidates = []
 
-            # Ưu tiên YouTube nếu được chỉ định ?source=youtube
-            if source == "youtube" and YTDLP_AVAILABLE:
-                yt_tried = True
-                yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
-                if yt_url:
-                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
-                    lyric_url = resolve_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song)
-                    self.send_json({
-                        "status": 200,
-                        "audio_url": proxy_audio_url,
-                        "lyric_url": lyric_url,
-                        "language": "vietnamese",
-                        "source": "youtube",
-                        "song_name": yt_title or song,
-                        "artist_name": yt_artist or artist or "YouTube",
-                    })
-                    return True
-
-            # Nguồn 1: Upstream Online /stream_pcm server nếu người dùng có cấu hình
-            if not self.headers.get("X-XiaoZhi-HOP") and SERVER_CONFIG.get("online_server_url"):
-                up = search_upstream_server(song, artist, source)
-                if up:
-                    lyric_url = up.get("lyric_url", "") if include_lyrics else ""
-                    if include_lyrics and not lyric_url:
-                        lyric_url = resolve_lyrics(up["song_name"], up["artist_name"], up["song_name"])
-                    self.send_json({
-                        "status": 200,
-                        "audio_url": up["audio_url"],
-                        "lyric_url": lyric_url,
-                        "language": "vietnamese",
-                        "source": up["source"],
-                        "song_name": up["song_name"],
-                        "artist_name": up["artist_name"],
-                    })
-                    return True
-
-            # Nguồn 2: Zing MP3 (bài không phải VIP qua yt-dlp)
-            zing_url, _, song_title, song_artist, zing_ext = search_online_vietnamese(song, artist)
-            if zing_url:
-                need_tc = (zing_ext and zing_ext != "mp3") or (".m3u8" in zing_url.lower())
-                tc_suffix = "&transcode=mp3" if need_tc else ""
-                proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(zing_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
-                lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
-                self.send_json({
-                    "status": 200,
-                    "audio_url": proxy_audio_url,
-                    "lyric_url": lyric_url,
-                    "language": "vietnamese",
-                    "source": "zingmp3",
-                    "song_name": song_title or song,
-                    "artist_name": song_artist or artist or "Online V-Pop",
-                })
+            def send_track_payload(payload):
+                self.send_json(payload)
                 return True
 
-            # Nguồn 3: SoundCloud (miễn phí, tự động bỏ qua các bài DRM Go+)
-            if YTDLP_AVAILABLE:
-                sc_url, sc_title, sc_safe, sc_artist = search_soundcloud(song, artist)
-                if sc_url:
-                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_url)}&title={urllib.parse.quote(sc_safe or sc_title or song)}&transcode=mp3"
-                    lyric_url = resolve_lyrics(song or sc_title, sc_artist or artist, sc_safe or sc_title or song)
-                    self.send_json({
-                        "status": 200,
-                        "audio_url": proxy_audio_url,
-                        "lyric_url": lyric_url,
-                        "language": "vietnamese",
-                        "source": "soundcloud",
-                        "song_name": sc_title or song,
-                        "artist_name": sc_artist or artist or "SoundCloud",
-                    })
-                    return True
+            # -------------------------------------------------
+            # VÒNG 1: Tìm BẢN CHUẨN (gốc) trên TẤT CẢ các nguồn theo thứ tự ưu tiên
+            # -------------------------------------------------
+            print("[Search Pass 1] Quét các nguồn theo thứ tự ưu tiên để tìm BẢN CHUẨN...")
+            for src in active_sources:
+                if src == "upstream":
+                    if not self.headers.get("X-XiaoZhi-HOP") and SERVER_CONFIG.get("online_server_url"):
+                        up = search_upstream_server(song, artist, source)
+                        if up:
+                            lyric_url = up.get("lyric_url", "") if include_lyrics else ""
+                            if include_lyrics and not lyric_url:
+                                lyric_url = resolve_lyrics(up["song_name"], up["artist_name"], up["song_name"])
+                            payload = {
+                                "status": 200,
+                                "audio_url": up["audio_url"],
+                                "lyric_url": lyric_url,
+                                "language": "vietnamese",
+                                "source": up["source"],
+                                "song_name": up["song_name"],
+                                "artist_name": up["artist_name"],
+                            }
+                            if not is_derivative_version(song, artist, up["song_name"]):
+                                return send_track_payload(payload)
+                            print(f"[Upstream] Chỉ thấy bản remix/cover '{up['song_name']}' -> giữ dự phòng vòng 2")
+                            deferred_payloads["upstream"] = payload
 
-            # Nguồn 4: YouTube / YouTube Music fallback
-            if YTDLP_AVAILABLE and not yt_tried:
-                yt_url, yt_title, yt_safe, yt_artist = search_youtube(song, artist)
-                if yt_url:
-                    proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_url)}&title={urllib.parse.quote(yt_safe or yt_title or song)}&transcode=mp3"
-                    lyric_url = resolve_lyrics(song or yt_title, yt_artist or artist, yt_safe or yt_title or song)
-                    self.send_json({
+                elif src == "zingmp3":
+                    std_list, deriv_list = search_zing_candidates(song, artist)
+                    zing_deferred_candidates = deriv_list
+                    zing_hit = resolve_zing_song_list(std_list, song, artist)
+                    if zing_hit:
+                        zing_url = zing_hit["stream_url"]
+                        zing_ext = zing_hit["ext"]
+                        song_title = zing_hit["song_name"]
+                        song_artist = zing_hit["artist_name"]
+                        need_tc = (zing_ext and zing_ext != "mp3") or (".m3u8" in zing_url.lower())
+                        tc_suffix = "&transcode=mp3" if need_tc else ""
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(zing_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
+                        lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "zingmp3",
+                            "song_name": song_title or song,
+                            "artist_name": song_artist or artist or "Online V-Pop",
+                        })
+
+                elif src == "soundcloud":
+                    if YTDLP_AVAILABLE:
+                        sc_std, sc_deriv = search_soundcloud_split(song, artist)
+                        if sc_std:
+                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_std['audio_url'])}&title={urllib.parse.quote(sc_std['safe_title'] or sc_std['title'] or song)}&transcode=mp3"
+                            lyric_url = resolve_lyrics(song or sc_std['title'], sc_std['artist'] or artist, sc_std['safe_title'] or sc_std['title'] or song)
+                            return send_track_payload({
+                                "status": 200,
+                                "audio_url": proxy_audio_url,
+                                "lyric_url": lyric_url,
+                                "language": "vietnamese",
+                                "source": "soundcloud",
+                                "song_name": sc_std['title'] or song,
+                                "artist_name": sc_std['artist'] or artist or "SoundCloud",
+                            })
+                        if sc_deriv:
+                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_deriv['audio_url'])}&title={urllib.parse.quote(sc_deriv['safe_title'] or sc_deriv['title'] or song)}&transcode=mp3"
+                            deferred_payloads["soundcloud"] = {
+                                "audio_url": proxy_audio_url,
+                                "song_name": sc_deriv['title'] or song,
+                                "artist_name": sc_deriv['artist'] or artist or "SoundCloud",
+                                "cache_key": sc_deriv['safe_title'] or sc_deriv['title'] or song,
+                            }
+
+                elif src == "youtube":
+                    if YTDLP_AVAILABLE:
+                        yt_std, yt_deriv = search_youtube_split(song, artist)
+                        if yt_std:
+                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_std['audio_url'])}&title={urllib.parse.quote(yt_std['safe_title'] or yt_std['title'] or song)}&transcode=mp3"
+                            lyric_url = resolve_lyrics(song or yt_std['title'], yt_std['artist'] or artist, yt_std['safe_title'] or yt_std['title'] or song)
+                            return send_track_payload({
+                                "status": 200,
+                                "audio_url": proxy_audio_url,
+                                "lyric_url": lyric_url,
+                                "language": "vietnamese",
+                                "source": "youtube",
+                                "song_name": yt_std['title'] or song,
+                                "artist_name": yt_std['artist'] or artist or "YouTube",
+                            })
+                        if yt_deriv:
+                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_deriv['audio_url'])}&title={urllib.parse.quote(yt_deriv['safe_title'] or yt_deriv['title'] or song)}&transcode=mp3"
+                            deferred_payloads["youtube"] = {
+                                "audio_url": proxy_audio_url,
+                                "song_name": yt_deriv['title'] or song,
+                                "artist_name": yt_deriv['artist'] or artist or "YouTube",
+                                "cache_key": yt_deriv['safe_title'] or yt_deriv['title'] or song,
+                            }
+
+            # -------------------------------------------------
+            # VÒNG 2: Không nguồn nào có bản chuẩn -> Fallback sang bản Remix / Cover
+            # -------------------------------------------------
+            print("[Search Pass 2] Không có bản chuẩn ở các nguồn -> chuyển sang tìm bản Remix / Cover...")
+            for src in active_sources:
+                if src == "upstream" and "upstream" in deferred_payloads:
+                    return send_track_payload(deferred_payloads["upstream"])
+
+                elif src == "zingmp3" and zing_deferred_candidates:
+                    zing_hit = resolve_zing_song_list(zing_deferred_candidates, song, artist)
+                    if zing_hit:
+                        zing_url = zing_hit["stream_url"]
+                        zing_ext = zing_hit["ext"]
+                        song_title = zing_hit["song_name"]
+                        song_artist = zing_hit["artist_name"]
+                        need_tc = (zing_ext and zing_ext != "mp3") or (".m3u8" in zing_url.lower())
+                        tc_suffix = "&transcode=mp3" if need_tc else ""
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(zing_url)}&title={urllib.parse.quote(song_title or song)}{tc_suffix}"
+                        lyric_url = resolve_lyrics(song_title or song, song_artist or artist, song_title or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "zingmp3",
+                            "song_name": song_title or song,
+                            "artist_name": song_artist or artist or "Online V-Pop",
+                        })
+
+                elif src == "soundcloud":
+                    if "soundcloud" in deferred_payloads:
+                        item = deferred_payloads["soundcloud"]
+                        lyric_url = resolve_lyrics(song or item["song_name"], item["artist_name"], item["cache_key"])
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": item["audio_url"],
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "soundcloud",
+                            "song_name": item["song_name"],
+                            "artist_name": item["artist_name"],
+                        })
+                    sc_cov = search_soundcloud_cover_fallback(song, artist)
+                    if sc_cov:
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_cov['audio_url'])}&title={urllib.parse.quote(sc_cov['safe_title'] or sc_cov['title'] or song)}&transcode=mp3"
+                        lyric_url = resolve_lyrics(song or sc_cov['title'], sc_cov['artist'], sc_cov['safe_title'] or sc_cov['title'] or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "soundcloud",
+                            "song_name": sc_cov['title'] or song,
+                            "artist_name": sc_cov['artist'],
+                        })
+
+                elif src == "youtube" and "youtube" in deferred_payloads:
+                    item = deferred_payloads["youtube"]
+                    lyric_url = resolve_lyrics(song or item["song_name"], item["artist_name"], item["cache_key"])
+                    return send_track_payload({
                         "status": 200,
-                        "audio_url": proxy_audio_url,
+                        "audio_url": item["audio_url"],
                         "lyric_url": lyric_url,
                         "language": "vietnamese",
                         "source": "youtube",
-                        "song_name": yt_title or song,
-                        "artist_name": yt_artist or artist or "YouTube",
+                        "song_name": item["song_name"],
+                        "artist_name": item["artist_name"],
                     })
-                    return True
 
             return False
 
@@ -1355,6 +1638,14 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         input[type=text], select {{ padding: 10px; width: 65%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; }}
         button {{ padding: 10px 18px; border-radius: 6px; border: none; background: #38bdf8; color: #000; font-weight: bold; cursor: pointer; }}
         button:hover {{ background: #7dd3fc; }}
+        .order-list {{ list-style: none; padding: 0; margin: 8px 0 12px 0; max-width: 560px; }}
+        .order-item {{ display: flex; align-items: center; justify-content: space-between; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; }}
+        .order-item.disabled {{ opacity: 0.55; }}
+        .order-left {{ display: flex; align-items: center; gap: 10px; }}
+        .order-rank {{ display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 50%; background: #0284c7; color: #fff; font-size: 12px; font-weight: bold; }}
+        .order-btns button {{ padding: 4px 10px; font-size: 12px; margin-left: 4px; background: #334155; color: #f8fafc; }}
+        .order-btns button:hover:not(:disabled) {{ background: #475569; }}
+        .order-btns button:disabled {{ opacity: 0.35; cursor: not-allowed; }}
         #testResult, #cfgStatus {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
     </style>
 </head>
@@ -1370,16 +1661,18 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         </div>
 
         <div class="info-card">
-            <h3>🌐 Cấu hình nguồn Trực tuyến, Cache &amp; Thứ tự ưu tiên:</h3>
+            <h3>🌐 Cấu hình nguồn Trực tuyến, Thứ tự ưu tiên &amp; Cache:</h3>
             <label>Upstream Online Music Server (/stream_pcm bên ngoài - tùy chọn):</label><br>
             <input type="text" id="onlineUrlInput" placeholder="https://your-music-server.onrender.com (bỏ trống nếu dùng nguồn miễn phí tích hợp)">
             <br>
-            <label>Thứ tự tìm bài hát:</label><br>
+            <label>Chế độ ưu tiên Online / Local:</label><br>
             <select id="prioritySelect">
                 <option value="online_first">Ưu tiên Online trước → Fallback Local</option>
                 <option value="local_first">Ưu tiên Local trước → Fallback Online</option>
             </select>
             <br>
+            <label>Thứ tự ưu tiên các nguồn Online (luôn tìm hết <b>Bản Chuẩn</b> trước khi tìm Remix/Cover):</label>
+            <ul id="sourceOrderList" class="order-list"></ul>
             <label style="display:inline-flex;align-items:center;gap:8px;margin:6px 0 10px 0;cursor:pointer;">
                 <input type="checkbox" id="enableCacheCheck">
                 <span>Lưu cache file nhạc &amp; lyrics xuống ổ đĩa (tắt để tránh đầy bộ nhớ)</span>
@@ -1392,6 +1685,9 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         <div class="info-card">
             <h3>⚙️ Trạng thái dịch vụ nguồn nhạc:</h3>
             <ul>
+                <li>Chế độ lọc phiên bản:
+                    <span class="feature-tag tag-active">Tìm Bản Chuẩn trước → Remix/Cover sau</span>
+                </li>
                 <li>SoundCloud Miễn phí (yt-dlp + Tự lọc bỏ DRM Go+):
                     <span class="feature-tag {'tag-active' if YTDLP_AVAILABLE else 'tag-inactive'}">{'ĐÃ BẬT' if YTDLP_AVAILABLE else 'CHƯA CÀI'}</span>
                 </li>
@@ -1432,20 +1728,76 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
     <script>
         const initCfg = {cfg_json};
+        const SOURCE_LABELS = {{
+            upstream: 'Upstream Server (/stream_pcm ngoài)',
+            zingmp3: 'Zing MP3 (Nhạc Việt miễn phí không VIP)',
+            soundcloud: 'SoundCloud (Miễn phí, lọc bỏ DRM Go+)',
+            youtube: 'YouTube / YouTube Music'
+        }};
+
+        let currentOrder = Array.isArray(initCfg.source_order) && initCfg.source_order.length
+            ? [...initCfg.source_order]
+            : ['upstream', 'zingmp3', 'soundcloud', 'youtube'];
+        let disabledSet = new Set(Array.isArray(initCfg.disabled_sources) ? initCfg.disabled_sources : []);
+
         document.getElementById('onlineUrlInput').value = initCfg.online_server_url || '';
         document.getElementById('prioritySelect').value = initCfg.search_priority || 'online_first';
         document.getElementById('enableCacheCheck').checked = Boolean(initCfg.enable_cache);
+
+        function renderSourceOrder() {{
+            const ul = document.getElementById('sourceOrderList');
+            ul.innerHTML = '';
+            currentOrder.forEach((src, idx) => {{
+                const isEnabled = !disabledSet.has(src);
+                const li = document.createElement('li');
+                li.className = 'order-item' + (isEnabled ? '' : ' disabled');
+                li.innerHTML = `
+                    <div class="order-left">
+                        <span class="order-rank">${{idx + 1}}</span>
+                        <input type="checkbox" ${{isEnabled ? 'checked' : ''}} onchange="toggleSource('${{src}}', this.checked)">
+                        <span>${{SOURCE_LABELS[src] || src}}</span>
+                    </div>
+                    <div class="order-btns">
+                        <button type="button" onclick="moveSource(${{idx}}, -1)" ${{idx === 0 ? 'disabled' : ''}}>▲</button>
+                        <button type="button" onclick="moveSource(${{idx}}, 1)" ${{idx === currentOrder.length - 1 ? 'disabled' : ''}}>▼</button>
+                    </div>
+                `;
+                ul.appendChild(li);
+            }});
+        }}
+
+        function moveSource(index, delta) {{
+            const target = index + delta;
+            if (target < 0 || target >= currentOrder.length) return;
+            const tmp = currentOrder[index];
+            currentOrder[index] = currentOrder[target];
+            currentOrder[target] = tmp;
+            renderSourceOrder();
+        }}
+
+        function toggleSource(src, checked) {{
+            if (checked) {{
+                disabledSet.delete(src);
+            }} else {{
+                disabledSet.add(src);
+            }}
+            renderSourceOrder();
+        }}
+
+        renderSourceOrder();
 
         function saveConfig() {{
             const online_server_url = document.getElementById('onlineUrlInput').value.trim();
             const search_priority = document.getElementById('prioritySelect').value;
             const enable_cache = document.getElementById('enableCacheCheck').checked;
+            const source_order = currentOrder;
+            const disabled_sources = Array.from(disabledSet);
             const cfgDiv = document.getElementById('cfgStatus');
             cfgDiv.innerText = 'Đang lưu cấu hình...';
             fetch('/config', {{
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/json' }},
-                body: JSON.stringify({{ online_server_url, search_priority, enable_cache }})
+                body: JSON.stringify({{ online_server_url, search_priority, source_order, disabled_sources, enable_cache }})
             }})
                 .then(r => r.json())
                 .then(data => {{
@@ -1489,6 +1841,7 @@ def main():
     print(f"[*] Server đang chạy tại : http://{local_ip}:{PORT}")
     print(f"[*] Thư mục nhạc Local   : {MUSIC_DIR}")
     print(f"[*] Thứ tự ưu tiên tìm   : {SERVER_CONFIG.get('search_priority')}")
+    print(f"[*] Thứ tự nguồn Online  : {SERVER_CONFIG.get('source_order')} (Tắt: {SERVER_CONFIG.get('disabled_sources')})")
     print(f"[*] Auto-Cache xuống đĩa : {'BẬT' if SERVER_CONFIG.get('enable_cache') else 'TẮT (Stream trực tiếp)'}")
     print(f"[*] Upstream Online URL  : {SERVER_CONFIG.get('online_server_url') or '(không dùng)'}")
     print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp)' if YTDLP_AVAILABLE else 'TẮT'}")
