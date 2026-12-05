@@ -214,7 +214,31 @@ FFMPEG_BITRATE = str(os.environ.get("FFMPEG_BITRATE", "64k")).strip() or "64k"
 _LRC_MEM_CACHE = collections.OrderedDict()
 _LRC_LOCK = threading.Lock()
 _LRC_MEM_MAX = 32
+_STREAM_HEADERS_CACHE = collections.OrderedDict()
+_STREAM_HEADERS_LOCK = threading.Lock()
 _FFMPEG_READRATE_CAPABLE = None
+
+
+def remember_stream_headers(url, headers):
+    """Lưu User-Agent / HTTP headers từ yt-dlp để FFmpeg dùng khi tải googlevideo.com"""
+    if not url or not isinstance(headers, dict) or not headers:
+        return
+    clean_hdrs = {str(k): str(v) for k, v in headers.items() if k and v}
+    if not clean_hdrs:
+        return
+    with _STREAM_HEADERS_LOCK:
+        _STREAM_HEADERS_CACHE[url] = clean_hdrs
+        _STREAM_HEADERS_CACHE.move_to_end(url)
+        while len(_STREAM_HEADERS_CACHE) > 64:
+            _STREAM_HEADERS_CACHE.popitem(last=False)
+
+
+def get_stream_headers(url):
+    """Lấy lại HTTP headers (User-Agent) đã lưu cho stream URL"""
+    if not url:
+        return {}
+    with _STREAM_HEADERS_LOCK:
+        return dict(_STREAM_HEADERS_CACHE.get(url) or {})
 
 
 def load_server_config():
@@ -447,18 +471,18 @@ def sanitize_filename(name):
 # 3. Nhận diện Phiên bản Chuẩn vs Bản Remix / Cover / Phối lại
 # -------------------------------------------------------------
 _DERIVATIVE_SINGLE_WORDS = (
-    "remix", "cover", "mashup", "nightcore", "speedup", "slowed", "reverb",
-    "karaoke", "instrumental", "beat", "acapella", "acoustic", "lofi",
-    "bootleg", "megamix", "nonstop", "vinahouse", "dj", "mix", "parody",
-    "reaction", "teaser", "trailer", "ringtone"
+    "remix", "remake", "rework", "cover", "mashup", "nightcore", "speedup",
+    "slowed", "reverb", "karaoke", "instrumental", "beat", "acapella",
+    "acoustic", "lofi", "bootleg", "megamix", "nonstop", "vinahouse",
+    "dj", "mix", "parody", "reaction", "teaser", "trailer", "ringtone"
 )
 
 _DERIVATIVE_PHRASES = (
-    "speed up", "slow down", "pitched up", "pitched down", "lo fi",
+    "speed up", "sped up", "slow down", "pitched up", "pitched down", "lo fi",
     "8d audio", "bass boosted", "live version", "live session", "live stage",
     "fanmade", "fan made", "piano version", "guitar version", "violin version",
-    "orchestra version", "hat lai", "phoi lai", "nhac che", "nhac song",
-    "nhac chuong", "lien khuc"
+    "orchestra version", "hat lai", "phoi lai", "lam lai", "nhac che",
+    "nhac song", "nhac chuong", "lien khuc"
 )
 
 
@@ -837,10 +861,12 @@ def search_soundcloud_split(query, artist=""):
     def format_sc(entry):
         if not entry:
             return None
+        stream_u = entry.get('url')
+        remember_stream_headers(stream_u, entry.get('http_headers'))
         title = entry.get('title') or query
         uploader = entry.get('uploader') or artist or "SoundCloud"
         return {
-            "audio_url": entry.get('url'),
+            "audio_url": stream_u,
             "title": title,
             "safe_title": sanitize_filename(title),
             "artist": uploader,
@@ -912,13 +938,13 @@ def search_youtube_split(query, artist=""):
 
     ydl_logger = _QuietYdlLogger()
     base_opts = apply_ydl_cookies({
-        'format': 'bestaudio/best',
+        'format': 'bestaudio[ext=m4a]/bestaudio/best/18/b',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'ignoreerrors': True,
         'logger': ydl_logger,
-        'socket_timeout': 8,
+        'socket_timeout': 5,
         'extractor_args': {
             'youtube': {
                 'player_client': ['android_vr', 'tv', 'web'],
@@ -926,8 +952,8 @@ def search_youtube_split(query, artist=""):
         },
     })
 
-    if "cookiefile" not in base_opts and time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
-        print("[YouTube] Đang tạm bỏ qua YouTube (IP cloud bị chặn bot, chưa nạp cookies)...")
+    if time.monotonic() < _YT_BOT_BLOCKED_UNTIL:
+        print("[YouTube] Đang tạm bỏ qua YouTube (chờ cập nhật cookies mới), chuyển nhanh sang nguồn kế tiếp...")
         return None, None
 
     search_query = f"{query} {artist}".strip()
@@ -977,10 +1003,12 @@ def search_youtube_split(query, artist=""):
             with yt_dlp.YoutubeDL(resolve_opts) as ydl:
                 detail = ydl.extract_info(watch_url, download=False)
             if isinstance(detail, dict) and detail.get('url'):
+                stream_u = detail.get('url')
+                remember_stream_headers(stream_u, detail.get('http_headers'))
                 title = detail.get('title') or candidate.get('title') or query
                 uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
                 return {
-                    "audio_url": detail.get('url'),
+                    "audio_url": stream_u,
                     "title": title,
                     "safe_title": sanitize_filename(title),
                     "artist": uploader,
@@ -990,26 +1018,35 @@ def search_youtube_split(query, artist=""):
 
         err_msg = ydl_logger.last_error or "Không trích xuất được luồng audio"
         if "not a bot" in err_msg or "Sign in to confirm" in err_msg:
+            _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
             if "cookiefile" not in base_opts:
-                _YT_BOT_BLOCKED_UNTIL = time.monotonic() + 1800.0
                 print("[YouTube] IP bị YouTube chặn bot (thiếu cookies) -> tạm bỏ qua YouTube 30 phút.")
             else:
-                print("[YouTube] Cookies hiện tại đã hết hạn hoặc bị YouTube từ chối -> chuyển sang nguồn kế tiếp.")
-        else:
-            print(f"[YouTube] Không lấy được link phát ({err_msg})")
+                print("[YouTube] Cookies hiện tại đã hết hạn hoặc bị YouTube từ chối -> tạm bỏ qua YouTube 30 phút.")
+            return "BOT_BLOCKED"
+        print(f"[YouTube] Bỏ qua video '{candidate.get('title', '')}': {err_msg}")
         return None
 
-    std_pick = _pick_best_entry(standard_candidates, query)
-    std_res = resolve_one_yt(std_pick)
-    if std_res:
-        print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
-        return std_res, None
+    ordered_std = sorted(
+        standard_candidates,
+        key=lambda e: (
+            1 if (is_title_match(query, e.get('title', '')) and (e.get('duration') or 0) >= 45) else 0,
+            1 if (e.get('duration') or 0) >= 45 else 0,
+        ),
+        reverse=True,
+    )
+    for cand in ordered_std[:3]:
+        std_res = resolve_one_yt(cand)
+        if std_res == "BOT_BLOCKED":
+            return None, None
+        if isinstance(std_res, dict):
+            print(f"[YouTube] Tìm thấy bản chuẩn: {std_res['title']}")
+            return std_res, None
 
-    # Chỉ thử giải mã bản remix/cover nếu không tìm được bản chuẩn nào
-    if not std_pick:
+    if not ordered_std and derivative_candidates:
         deriv_pick = _pick_best_entry(derivative_candidates, query)
         deriv_res = resolve_one_yt(deriv_pick)
-        if deriv_res:
+        if isinstance(deriv_res, dict):
             print(f"[YouTube] Chỉ thấy bản remix/cover: {deriv_res['title']} (giữ dự phòng vòng 2)")
             return None, deriv_res
 
@@ -1468,8 +1505,21 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         print(f"[FFmpeg Transcode] Phát MP3 ({FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE}): {title or os.path.basename(target_url)}")
 
         is_remote = target_url.startswith(("http://", "https://"))
+        saved_hdrs = get_stream_headers(target_url) if is_remote else {}
+        ua = saved_hdrs.get("User-Agent", "")
+        if not ua and "googlevideo.com" in target_url.lower():
+            ua = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip"
+
         cmd = [ffmpeg_bin]
         if is_remote:
+            if ua:
+                cmd.extend(["-user_agent", ua])
+            extra_lines = []
+            for hk in ("Referer", "Origin", "Cookie"):
+                if saved_hdrs.get(hk):
+                    extra_lines.append(f"{hk}: {saved_hdrs[hk]}")
+            if extra_lines:
+                cmd.extend(["-headers", "\r\n".join(extra_lines) + "\r\n"])
             cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
         cmd.extend(get_ffmpeg_readrate_args(ffmpeg_bin))
         cmd.extend([
@@ -1487,7 +1537,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         ])
 
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except Exception as e:
             print(f"[FFmpeg Transcode] Lỗi khởi chạy FFmpeg: {e}")
             self.send_error(500, f"FFmpeg execution failed: {e}")
@@ -1525,16 +1575,21 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     print("[FFmpeg Transcode] ESP32 đã ngắt kết nối (dừng phát bài hoặc chuyển bài).")
                     break
         finally:
+            err_text = ""
             try:
                 if eof_clean:
                     proc.wait(timeout=3)
                 else:
                     proc.kill()
+                if proc.stderr:
+                    err_text = proc.stderr.read().decode("utf-8", errors="ignore").strip()
             except Exception:
                 try:
                     proc.kill()
                 except Exception:
                     pass
+            if total_sent == 0 and err_text:
+                print(f"[FFmpeg Error] {err_text}")
             if cache_file:
                 cache_file.close()
                 if eof_clean and proc.returncode == 0 and total_sent > 100 * 1024:
