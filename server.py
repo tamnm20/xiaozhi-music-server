@@ -173,12 +173,144 @@ LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
 ALL_ONLINE_SOURCES = ["upstream", "jiosaavn", "zingmp3", "nct", "soundcloud", "youtube"]
+ALL_AI_PROVIDERS = [
+    "gemini",
+    "groq",
+    "openrouter",
+    "cerebras",
+    "mistral",
+    "sambanova",
+    "nvidia",
+    "pollinations",
+    "custom",
+]
+
+AI_SYSTEM_PROMPT = (
+    "Bạn là trợ lý giọng nói XiaoZhi. Hãy trả lời chính xác, tự nhiên bằng tiếng Việt, ngắn gọn "
+    "(2-5 câu trừ khi người dùng hỏi chi tiết), tránh ký hiệu markdown rườm rà như bảng hoặc dấu ** "
+    "để đọc thành tiếng dễ nghe."
+)
+
+AI_PROVIDER_SPECS = {
+    "gemini": {
+        "label": "Google Gemini",
+        "env_var": "GEMINI_API_KEY",
+        "default_model": "gemini-3.5-flash-lite",
+        "models": [
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemma-4",
+            "gemini-2.5-flash-lite",
+        ],
+        "requires_key": True,
+        "signup_url": "https://aistudio.google.com/apikey",
+        "note": "Miễn phí, không cần thẻ tín dụng (Gemini 3.5 Flash Lite / 3.6 Flash / Gemini 4 Hydrogen).",
+    },
+    "groq": {
+        "label": "Groq Cloud",
+        "env_var": "GROQ_API_KEY",
+        "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+        "default_model": "openai/gpt-oss-120b",
+        "models": [
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b",
+            "llama-3.3-70b-versatile",
+        ],
+        "requires_key": True,
+        "signup_url": "https://console.groq.com/keys",
+        "note": "Siêu nhanh, Free Tier không cần thẻ.",
+    },
+    "openrouter": {
+        "label": "OpenRouter (:free)",
+        "env_var": "OPENROUTER_API_KEY",
+        "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+        "default_model": "openrouter/free",
+        "models": [
+            "openrouter/free",
+            "deepseek/deepseek-r1:free",
+            "google/gemma-3-27b-it:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        ],
+        "requires_key": True,
+        "signup_url": "https://openrouter.ai/keys",
+        "note": "1 API Key dùng nhiều model :free (openrouter/free, deepseek-r1:free).",
+    },
+    "cerebras": {
+        "label": "Cerebras Cloud",
+        "env_var": "CEREBRAS_API_KEY",
+        "endpoint": "https://api.cerebras.ai/v1/chat/completions",
+        "default_model": "gpt-oss-120b",
+        "models": ["gpt-oss-120b", "qwen-3.8-27b"],
+        "requires_key": True,
+        "signup_url": "https://cloud.cerebras.ai",
+        "note": "Free Tier ~1M tokens/ngày, không cần thẻ tín dụng.",
+    },
+    "mistral": {
+        "label": "Mistral AI",
+        "env_var": "MISTRAL_API_KEY",
+        "endpoint": "https://api.mistral.ai/v1/chat/completions",
+        "default_model": "mistral-small-latest",
+        "models": ["mistral-small-latest", "open-mistral-nemo"],
+        "requires_key": True,
+        "signup_url": "https://console.mistral.ai/api-keys/",
+        "note": "Free Mode không cần thẻ tín dụng (mistral-small-latest).",
+    },
+    "sambanova": {
+        "label": "SambaNova Cloud",
+        "env_var": "SAMBANOVA_API_KEY",
+        "endpoint": "https://api.sambanova.ai/v1/chat/completions",
+        "default_model": "gpt-oss-120b",
+        "models": ["gpt-oss-120b", "Meta-Llama-3.3-70B-Instruct"],
+        "requires_key": True,
+        "signup_url": "https://cloud.sambanova.ai",
+        "note": "Free Tier tốc độ cao (~20 RPM), không cần thẻ.",
+    },
+    "nvidia": {
+        "label": "NVIDIA NIM",
+        "env_var": "NVIDIA_API_KEY",
+        "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "default_model": "meta/llama-3.3-70b-instruct",
+        "models": ["meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"],
+        "requires_key": True,
+        "signup_url": "https://build.nvidia.com",
+        "note": "Free Developer Credits không cần thẻ.",
+    },
+    "pollinations": {
+        "label": "Pollinations AI",
+        "env_var": "POLLINATIONS_API_KEY",
+        "endpoint": "https://gen.pollinations.ai/v1/chat/completions",
+        "default_model": "openai",
+        "models": ["openai", "openai-fast", "mistral", "gemini"],
+        "requires_key": False,
+        "signup_url": "https://enter.pollinations.ai",
+        "note": "Miễn phí KHÔNG cần Key (hoặc dùng Key free để bỏ giới hạn IP chung).",
+    },
+    "custom": {
+        "label": "Custom OpenAI URL",
+        "env_var": "AI_CUSTOM_KEY",
+        "endpoint": "",
+        "default_model": "gpt-4o-mini",
+        "models": [
+            "gpt-4o-mini",
+            "@cf/openai/gpt-oss-120b",
+            "@cf/zai-org/glm-4.7-flash",
+            "llama3.2",
+        ],
+        "requires_key": False,
+        "signup_url": "https://developers.cloudflare.com/workers-ai/",
+        "note": "Cloudflare Workers AI (free 10k Neurons/ngày), Hugging Face Router hoặc Ollama LAN.",
+    },
+}
 
 os.makedirs(MUSIC_DIR, exist_ok=True)
 os.makedirs(LYRICS_DIR, exist_ok=True)
 
 
-def _parse_source_list(raw_val, fallback):
+def _parse_source_list(raw_val, fallback, allowed=None):
+    valid_set = list(allowed if allowed is not None else ALL_ONLINE_SOURCES)
     if isinstance(raw_val, str):
         items = [x.strip().lower() for x in raw_val.split(",") if x.strip()]
     elif isinstance(raw_val, list):
@@ -187,22 +319,30 @@ def _parse_source_list(raw_val, fallback):
         items = list(fallback)
     cleaned = []
     for item in items:
-        if item in ALL_ONLINE_SOURCES and item not in cleaned:
+        if item in valid_set and item not in cleaned:
             cleaned.append(item)
-    for item in ALL_ONLINE_SOURCES:
+    for item in valid_set:
         if item not in cleaned:
             cleaned.append(item)
     return cleaned
 
 
-def _parse_disabled_sources(raw_val):
+def _parse_disabled_sources(raw_val, allowed=None):
+    valid_set = allowed if allowed is not None else ALL_ONLINE_SOURCES
     if isinstance(raw_val, str):
         items = [x.strip().lower() for x in raw_val.split(",") if x.strip()]
     elif isinstance(raw_val, list):
         items = [str(x).strip().lower() for x in raw_val if str(x).strip()]
     else:
         items = []
-    return [x for x in dict.fromkeys(items) if x in ALL_ONLINE_SOURCES]
+    return [x for x in dict.fromkeys(items) if x in valid_set]
+
+
+def _normalize_ai_provider(val):
+    p = str(val or "auto").strip().lower()
+    if p == "auto" or p in AI_PROVIDER_SPECS:
+        return p
+    return "auto"
 
 
 SERVER_CONFIG = {
@@ -212,6 +352,17 @@ SERVER_CONFIG = {
     "disabled_sources": _parse_disabled_sources(os.environ.get("MUSIC_DISABLED_SOURCES", "")),
     "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
     "enable_lyrics": os.environ.get("ENABLE_MUSIC_LYRICS", "0").strip().lower() in ("1", "true", "yes"),
+    "ai_provider": _normalize_ai_provider(os.environ.get("AI_PROVIDER", "auto")),
+    "ai_fallback_order": _parse_source_list(
+        os.environ.get("AI_FALLBACK_ORDER", ""), ALL_AI_PROVIDERS, ALL_AI_PROVIDERS
+    ),
+    "ai_disabled_providers": _parse_disabled_sources(
+        os.environ.get("AI_DISABLED_PROVIDERS", ""), ALL_AI_PROVIDERS
+    ),
+    "ai_enable_fallback": os.environ.get("AI_ENABLE_FALLBACK", "1").strip().lower() in ("1", "true", "yes"),
+    "ai_models": {k: v["default_model"] for k, v in AI_PROVIDER_SPECS.items()},
+    "ai_custom_url": os.environ.get("AI_CUSTOM_URL", "").strip().rstrip("/"),
+    "ai_keys": {},
 }
 
 FFMPEG_SAMPLE_RATE = str(os.environ.get("FFMPEG_SAMPLE_RATE", "24000")).strip() or "24000"
@@ -268,6 +419,31 @@ def load_server_config():
                 SERVER_CONFIG["enable_cache"] = bool(data["enable_cache"])
             if "enable_lyrics" in data and not os.environ.get("ENABLE_MUSIC_LYRICS"):
                 SERVER_CONFIG["enable_lyrics"] = bool(data["enable_lyrics"])
+            if "ai_provider" in data and not os.environ.get("AI_PROVIDER"):
+                SERVER_CONFIG["ai_provider"] = _normalize_ai_provider(data["ai_provider"])
+            if "ai_fallback_order" in data and not os.environ.get("AI_FALLBACK_ORDER"):
+                SERVER_CONFIG["ai_fallback_order"] = _parse_source_list(
+                    data["ai_fallback_order"], ALL_AI_PROVIDERS, ALL_AI_PROVIDERS
+                )
+            if "ai_disabled_providers" in data and not os.environ.get("AI_DISABLED_PROVIDERS"):
+                SERVER_CONFIG["ai_disabled_providers"] = _parse_disabled_sources(
+                    data["ai_disabled_providers"], ALL_AI_PROVIDERS
+                )
+            if "ai_enable_fallback" in data and not os.environ.get("AI_ENABLE_FALLBACK"):
+                SERVER_CONFIG["ai_enable_fallback"] = bool(data["ai_enable_fallback"])
+            if isinstance(data.get("ai_models"), dict):
+                for k, v in data["ai_models"].items():
+                    if k in AI_PROVIDER_SPECS and isinstance(v, str) and v.strip():
+                        clean_m = v.strip()
+                        if k == "gemini" and clean_m == "gemini-2.5-flash":
+                            clean_m = AI_PROVIDER_SPECS["gemini"]["default_model"]
+                        SERVER_CONFIG["ai_models"][k] = clean_m
+            if "ai_custom_url" in data and not os.environ.get("AI_CUSTOM_URL"):
+                SERVER_CONFIG["ai_custom_url"] = str(data["ai_custom_url"] or "").strip().rstrip("/")
+            if isinstance(data.get("ai_keys"), dict):
+                for k, v in data["ai_keys"].items():
+                    if k in AI_PROVIDER_SPECS and isinstance(v, str) and v.strip():
+                        SERVER_CONFIG["ai_keys"][k] = v.strip()
     except Exception as e:
         print(f"[Config] Không thể đọc server_config.json: {e}")
 
@@ -279,6 +455,55 @@ def save_server_config():
             json.dump(SERVER_CONFIG, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"[Config] Không thể ghi server_config.json: {e}")
+
+
+def _mask_secret(secret):
+    s = str(secret or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:4]}...{s[-4:]}"
+
+
+def _resolve_ai_key(provider):
+    spec = AI_PROVIDER_SPECS.get(provider)
+    if not spec:
+        return "", "none"
+    env_name = spec.get("env_var", "")
+    env_val = os.environ.get(env_name, "").strip() if env_name else ""
+    if env_val:
+        return env_val, "env"
+    cfg_val = str((SERVER_CONFIG.get("ai_keys") or {}).get(provider, "")).strip()
+    if cfg_val:
+        return cfg_val, "config"
+    return "", "none"
+
+
+def get_ai_key_status():
+    status = {}
+    for prov, spec in AI_PROVIDER_SPECS.items():
+        val, src = _resolve_ai_key(prov)
+        status[prov] = {
+            "label": spec["label"],
+            "configured": bool(val),
+            "requires_key": bool(spec["requires_key"]),
+            "source": src,
+            "hint": _mask_secret(val) if val else ("Không cần Key" if not spec["requires_key"] else "Chưa cấu hình"),
+            "default_model": spec["default_model"],
+            "models": list(spec.get("models") or [spec["default_model"]]),
+            "signup_url": spec["signup_url"],
+            "note": spec["note"],
+            "env_var": spec["env_var"],
+        }
+    return status
+
+
+def get_public_server_config():
+    """Trả bản sao SERVER_CONFIG đã ẩn toàn bộ raw API key để hiển thị công khai an toàn."""
+    cfg = {k: v for k, v in SERVER_CONFIG.items() if k != "ai_keys"}
+    cfg["ai_key_status"] = get_ai_key_status()
+    return cfg
 
 
 load_server_config()
@@ -531,81 +756,6 @@ def is_valid_mp3_file(file_path):
     except Exception:
         return False
     return False
-
-
-def probe_audio_duration(file_path):
-    """Ước lượng thời lượng (giây) của file nhạc local nhanh qua ffprobe hoặc MP3 frame bitrate"""
-    if not file_path or not os.path.isfile(file_path):
-        return 0
-    ffmpeg_bin = get_ffmpeg_bin()
-    if ffmpeg_bin:
-        ffprobe_bin = os.path.join(os.path.dirname(ffmpeg_bin), "ffprobe" + (".exe" if os.name == "nt" else ""))
-        if os.path.isfile(ffprobe_bin):
-            try:
-                out = subprocess.check_output(
-                    [
-                        ffprobe_bin,
-                        "-v",
-                        "error",
-                        "-show_entries",
-                        "format=duration",
-                        "-of",
-                        "default=noprint_wrappers=1:nokey=1",
-                        file_path,
-                    ],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=3,
-                ).strip()
-                dur_val = int(float(out))
-                if dur_val > 0:
-                    return dur_val
-            except Exception:
-                pass
-
-    # Fallback thuần Python cho file MP3 CBR: đọc bitrate tại frame MP3 đầu tiên
-    try:
-        file_size = os.path.getsize(file_path)
-        with open(file_path, 'rb') as f:
-            offset = 0
-            while offset + 10 < file_size:
-                f.seek(offset)
-                tag_hdr = f.read(10)
-                if (
-                    len(tag_hdr) == 10
-                    and tag_hdr[:3] == b'ID3'
-                    and tag_hdr[3] < 0xFF
-                    and tag_hdr[4] < 0xFF
-                    and all((b & 0x80) == 0 for b in tag_hdr[6:10])
-                ):
-                    tag_size = (
-                        ((tag_hdr[6] & 0x7F) << 21)
-                        | ((tag_hdr[7] & 0x7F) << 14)
-                        | ((tag_hdr[8] & 0x7F) << 7)
-                        | (tag_hdr[9] & 0x7F)
-                    )
-                    offset += 10 + tag_size + (10 if (tag_hdr[5] & 0x10) else 0)
-                else:
-                    break
-            f.seek(offset)
-            buf = f.read(8192)
-            for pos in range(0, max(0, len(buf) - 4)):
-                parsed = _parse_mp3_frame_header(buf[pos:pos + 4])
-                if not parsed:
-                    continue
-                hdr_bytes = buf[pos:pos + 4]
-                val = int.from_bytes(hdr_bytes, 'big')
-                ver = (val >> 19) & 3
-                br_idx = (val >> 12) & 15
-                bitrate_v1 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
-                bitrate_v2 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
-                br_kbps = (bitrate_v1 if ver == 3 else bitrate_v2)[br_idx]
-                audio_bytes = max(0, file_size - offset - pos)
-                if br_kbps > 0 and audio_bytes > 0:
-                    return max(1, int((audio_bytes * 8) / (br_kbps * 1000)))
-    except Exception:
-        pass
-    return 0
 
 
 def get_local_ip():
@@ -885,22 +1035,12 @@ def search_upstream_server(song, artist="", source="auto"):
             raw_audio = (data.get("audio_url") or "").strip()
             if raw_audio:
                 raw_lyric = (data.get("lyric_url") or "").strip()
-                try:
-                    up_dur = int(float(data.get("duration") or 0))
-                except (TypeError, ValueError):
-                    up_dur = 0
-                if up_dur <= 0:
-                    try:
-                        up_dur = int(float(data.get("duration_ms") or 0) // 1000)
-                    except (TypeError, ValueError):
-                        up_dur = 0
                 return {
                     "audio_url": resolve_upstream_url(upstream_url, raw_audio),
                     "lyric_url": resolve_upstream_url(upstream_url, raw_lyric) if raw_lyric else "",
                     "song_name": data.get("song_name") or song,
                     "artist_name": data.get("artist_name") or artist or "Online Server",
                     "source": data.get("source") or "upstream_online",
-                    "duration": up_dur,
                 }
         else:
             print(f"[Upstream] Server trực tuyến trả về HTTP {resp.status_code}, chuyển sang nguồn khác...")
@@ -1115,61 +1255,165 @@ def search_jiosaavn_split(query, artist=""):
 # -------------------------------------------------------------
 # 6B. Tìm kiếm Nhạc Online Miễn Phí (Zing MP3, Nhạc Của Tui, SoundCloud, YouTube)
 # -------------------------------------------------------------
+_ZING_API_KEY = "88265e20d428a4659db7421a58970c9b"
+_ZING_SECRET_KEY = b"2aa2d1c561e809b267f3638c4a307aab"
+_ZING_VERSION = "1.6.34"
+_ZING_SESSION = None
+_ZING_SESSION_TS = 0.0
+_ZING_LOCK = threading.Lock()
+
+_NCT_SESSION = None
+_NCT_SESSION_TS = 0.0
+_NCT_LOCK = threading.Lock()
+
+
+def _slugify_vi(text):
+    """Tạo slug URL chuẩn cho Zing MP3 / Nhạc Của Tui từ chuỗi tiếng Việt"""
+    clean = remove_accents(text)
+    clean = re.sub(r'[^a-z0-9]+', '-', clean).strip('-')
+    return clean or "bai-hat"
+
+
+def _zing_sign_url(path, extra_params=None, sign_params=None):
+    """Tạo URL có chữ ký HMAC-SHA512 chuẩn của Zing MP3 API v2"""
+    ctime = str(int(time.time()))
+    base_sign = {"ctime": ctime, "version": _ZING_VERSION}
+    if sign_params:
+        base_sign.update({k: str(v) for k, v in sign_params.items() if v is not None})
+
+    param_str = "".join(f"{k}={base_sign[k]}" for k in sorted(base_sign.keys()))
+    sha256_hex = hashlib.sha256(param_str.encode("utf-8")).hexdigest()
+    sig = hmac.new(_ZING_SECRET_KEY, (path + sha256_hex).encode("utf-8"), hashlib.sha512).hexdigest()
+
+    query_dict = {}
+    if extra_params:
+        query_dict.update(extra_params)
+    query_dict.update(base_sign)
+    query_dict["sig"] = sig
+    query_dict["apiKey"] = _ZING_API_KEY
+    return f"https://zingmp3.vn{path}?{urllib.parse.urlencode(query_dict)}"
+
+
+def _get_zing_session():
+    """Khởi tạo và giữ session cookie từ trang chủ zingmp3.vn để gọi API v2"""
+    global _ZING_SESSION, _ZING_SESSION_TS
+    if not REQUESTS_AVAILABLE:
+        return None
+    with _ZING_LOCK:
+        now = time.monotonic()
+        if _ZING_SESSION is not None and (now - _ZING_SESSION_TS) < 900:
+            return _ZING_SESSION
+        sess = requests.Session()
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+            "Referer": "https://zingmp3.vn/",
+            "Origin": "https://zingmp3.vn",
+        })
+        try:
+            sess.get("https://zingmp3.vn/", timeout=5)
+        except Exception:
+            pass
+        _ZING_SESSION = sess
+        _ZING_SESSION_TS = now
+        return sess
+
+
 def search_zing_candidates(query, artist=""):
-    """Lấy danh sách gợi ý bài hát từ Zing MP3 và phân tách thành (bản_chuẩn, bản_remix_cover)"""
-    if not REQUESTS_AVAILABLE or not YTDLP_AVAILABLE:
-        print("[ZingMP3] Bỏ qua Zing MP3 (thiếu thư viện requests hoặc yt-dlp).")
+    """
+    Tìm bài hát trên Zing MP3 qua API v2 (/api/v2/search/multi) kèm dự phòng http://ac.mp3.zing.vn,
+    sau đó phân tách thành (bản_chuẩn, bản_remix_cover).
+    """
+    if not REQUESTS_AVAILABLE:
+        print("[ZingMP3] Bỏ qua Zing MP3 (thiếu thư viện requests).")
         return [], []
 
     search_query = f"{query} {artist}".strip()
     print(f"[ZingMP3] Đang tìm kiếm trên Zing MP3: '{search_query}'...")
 
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Referer': 'https://zingmp3.vn/'
-    }
-
-    # ac.mp3.zing.vn thường trả rỗng nếu ghép cả tên bài + ca sĩ dài, nên thử cả query gốc nếu cần
     queries_to_try = [search_query]
     if artist and query.strip() and query.strip().lower() != search_query.lower():
         queries_to_try.append(query.strip())
 
-    song_list = []
-    for q_try in queries_to_try:
-        for scheme in ("http", "https"):
+    raw_songs = []
+    sess = _get_zing_session()
+
+    # 1. Thử Zing MP3 API v2 (/api/v2/search/multi)
+    if sess is not None:
+        for q_try in queries_to_try:
             try:
-                url = f"{scheme}://ac.mp3.zing.vn/complete?type=song&num=10&query={urllib.parse.quote(q_try)}"
-                resp = requests.get(url, headers=headers, timeout=5)
+                api_url = _zing_sign_url("/api/v2/search/multi", extra_params={"q": q_try})
+                resp = sess.get(api_url, timeout=6)
                 if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, dict) and data.get('data') and len(data['data']) > 0:
-                        found = data['data'][0].get('song') or []
-                        if found:
-                            song_list = found
+                    payload = resp.json() or {}
+                    if payload.get("err") == 0 and isinstance(payload.get("data"), dict):
+                        songs = payload["data"].get("songs") or []
+                        for s in songs:
+                            if not isinstance(s, dict) or not s.get("encodeId"):
+                                continue
+                            raw_songs.append({
+                                "id": s.get("encodeId"),
+                                "name": s.get("title") or query,
+                                "artist": s.get("artistsNames") or artist or "V-Pop",
+                                "link": s.get("link") or "",
+                                "streamingStatus": s.get("streamingStatus", 1),
+                            })
+                        if raw_songs:
+                            break
+            except Exception:
+                pass
+
+    # 2. Dự phòng API gợi ý http://ac.mp3.zing.vn/complete (chỉ dùng HTTP vì ac.mp3.zing.vn không có cert SSL riêng)
+    if not raw_songs:
+        ac_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://zingmp3.vn/",
+        }
+        for q_try in queries_to_try:
+            try:
+                url = f"http://ac.mp3.zing.vn/complete?type=song&num=10&query={urllib.parse.quote(q_try)}"
+                resp = requests.get(url, headers=ac_headers, timeout=5)
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    if isinstance(data, dict) and data.get("data") and len(data["data"]) > 0:
+                        found = data["data"][0].get("song") or []
+                        for s in found:
+                            if isinstance(s, dict) and s.get("id"):
+                                raw_songs.append({
+                                    "id": s.get("id"),
+                                    "name": s.get("name") or query,
+                                    "artist": s.get("artist") or artist or "V-Pop",
+                                    "link": "",
+                                    "streamingStatus": 1,
+                                })
+                        if raw_songs:
                             break
             except Exception as e:
-                print(f"[ZingMP3] Lỗi gọi API gợi ý ({scheme}): {e}")
-        if song_list:
-            break
+                print(f"[ZingMP3] Lỗi gọi API gợi ý: {e}")
 
-    if not song_list:
-        print(f"[ZingMP3] Không tìm thấy gợi ý nào cho '{search_query}'.")
+    if not raw_songs:
+        print(f"[ZingMP3] Không tìm thấy kết quả nào cho '{search_query}'.")
         return [], []
 
     artist_norm = remove_accents(artist)
-    if artist_norm:
-        song_list = sorted(
-            song_list,
-            key=lambda s: 1 if artist_norm in remove_accents(str(s.get('artist', ''))) else 0,
-            reverse=True,
-        )
+    raw_songs.sort(
+        key=lambda s: (
+            1 if s.get("streamingStatus", 1) == 1 else 0,
+            1 if (artist_norm and artist_norm in remove_accents(str(s.get("artist", "")))) else 0,
+        ),
+        reverse=True,
+    )
 
     standard_list = []
     derivative_list = []
-    for song in song_list:
-        if not song.get('id'):
+    seen_ids = set()
+    for song in raw_songs:
+        sid = song.get("id")
+        if not sid or sid in seen_ids:
             continue
-        title = song.get('name', query)
+        seen_ids.add(sid)
+        title = song.get("name", query)
         if is_derivative_version(query, artist, title):
             derivative_list.append(song)
         else:
@@ -1179,61 +1423,316 @@ def search_zing_candidates(query, artist=""):
     return standard_list, derivative_list
 
 
+def _shorten_ytdlp_error(err_text, max_len=90):
+    """Rút gọn thông báo lỗi dài dòng từ yt-dlp để log ngắn gọn dễ đọc."""
+    txt = str(err_text or "").strip()
+    if not txt:
+        return "VIP hoặc lỗi chữ ký API"
+    txt = txt.splitlines()[0].strip()
+    txt = re.sub(r'^(?:ERROR|WARNING)\s*:\s*(?:\[[^\]]+\]\s*)?', '', txt, flags=re.IGNORECASE)
+    txt = re.sub(r'\s*\(please report.*?\)', '', txt, flags=re.IGNORECASE)
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    low = txt.lower()
+    if "vip" in low:
+        return "Yêu cầu tài khoản VIP"
+    if "unable to extract" in low or "signature" in low or "sign" in low:
+        return "Lỗi chữ ký API / thay đổi giao diện"
+    if "403" in low or "forbidden" in low:
+        return "Bị từ chối truy cập (403)"
+    if len(txt) > max_len:
+        return txt[: max_len - 3].rstrip() + "..."
+    return txt
+
+
 def resolve_zing_song_list(song_list, query, artist=""):
-    """Thử trích xuất stream miễn phí (non-VIP) từ danh sách ứng viên Zing MP3"""
-    if not song_list or not YTDLP_AVAILABLE:
+    """
+    Trích xuất stream miễn phí (non-VIP) từ danh sách ứng viên Zing MP3:
+      1) API v2 /api/v2/song/get/streaming (nhận diện sớm lỗi chặn vùng IP nước ngoài)
+      2) Mobile JSON API (api.mp3.zing.vn/api/mobile/song/getsonginfo)
+      3) Fallback yt-dlp với đường dẫn đầy đủ (/bai-hat/{slug}/{id}.html)
+    Thoát sớm ngay sau 2 bài bị khóa VIP / lỗi chữ ký API để chuyển nhanh sang nguồn kế tiếp.
+    """
+    if not song_list:
         return None
+
+    sess = _get_zing_session()
+    ydl_logger = _QuietYdlLogger()
     ydl_opts = {
-        'format': 'bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'logger': _QuietYdlLogger(),
-        'socket_timeout': 8,
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "logger": ydl_logger,
+        "socket_timeout": 8,
     }
+
+    vip_or_blocked_count = 0
+
     for song in song_list[:4]:
-        song_id = song.get('id')
-        song_title = song.get('name', query)
-        song_artist = song.get('artist', artist or 'V-Pop')
+        song_id = song.get("id")
+        song_title = song.get("name") or query
+        song_artist = song.get("artist") or artist or "V-Pop"
+        if not song_id:
+            continue
+
+        if song.get("streamingStatus") == 2:
+            vip_or_blocked_count += 1
+            print(f"[ZingMP3] Bỏ qua '{song_title}' (gắn nhãn VIP).")
+            if vip_or_blocked_count >= 2:
+                print("[ZingMP3] Đã gặp 2 bài bị khóa VIP/chữ ký API -> thoát sớm sang nguồn kế tiếp.")
+                return None
+            continue
+
         print(f"[ZingMP3] Kiểm tra bài hát: '{song_title}' - {song_artist} (ID: {song_id})")
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(f"https://zingmp3.vn/bai-hat/{song_id}.html", download=False)
-            stream_url = info.get('url') if info else None
-            if stream_url:
-                ext = (info.get('ext') or '').lower()
-                try:
-                    dur = int(float((info or {}).get('duration') or song.get('duration') or 0))
-                except (TypeError, ValueError):
-                    dur = 0
-                print(f"[ZingMP3] Lấy thành công stream miễn phí ({ext or 'audio'}, {dur}s)!")
-                return {
-                    "stream_url": stream_url,
-                    "song_name": song_title,
-                    "artist_name": song_artist,
-                    "ext": ext,
-                    "duration": dur,
-                }
-        except Exception:
-            print(f"[ZingMP3] '{song_title}' yêu cầu VIP hoặc bị giới hạn, thử bài kế tiếp...")
-    print("[ZingMP3] Không lấy được luồng miễn phí (các kết quả đều yêu cầu VIP hoặc bị chặn).")
+
+        # Cách 1: API v2 /api/v2/song/get/streaming
+        hit_vip = False
+        if sess is not None:
+            try:
+                stream_api = _zing_sign_url("/api/v2/song/get/streaming", sign_params={"id": song_id})
+                resp = sess.get(stream_api, timeout=6)
+                if resp.status_code == 200:
+                    payload = resp.json() or {}
+                    err_code = payload.get("err")
+                    err_msg = str(payload.get("msg") or "")
+                    if err_code == 0 and isinstance(payload.get("data"), dict):
+                        sdata = payload["data"]
+                        cand_url = str(sdata.get("128") or sdata.get("320") or "").strip()
+                        if cand_url.startswith(("http://", "https://")):
+                            remember_stream_headers(cand_url, {
+                                "User-Agent": sess.headers.get("User-Agent", ""),
+                                "Referer": "https://zingmp3.vn/",
+                            })
+                            print("[ZingMP3] Lấy thành công stream MP3 128kbps qua API v2!")
+                            return {
+                                "stream_url": cand_url,
+                                "song_name": song_title,
+                                "artist_name": song_artist,
+                                "ext": "mp3",
+                            }
+                        if cand_url == "VIP":
+                            hit_vip = True
+                            vip_or_blocked_count += 1
+                            print(f"[ZingMP3] '{song_title}' yêu cầu tài khoản VIP.")
+                            if vip_or_blocked_count >= 2:
+                                print("[ZingMP3] Đã gặp 2 bài bị khóa VIP/chữ ký API -> thoát sớm sang nguồn kế tiếp.")
+                                return None
+                    elif err_code in (-1150, -1151) or any(k in err_msg.lower() for k in ("khu vực", "country", "region", "vietnam")):
+                        print(f"[ZingMP3] Zing MP3 chặn phát ngoài lãnh thổ Việt Nam ({err_msg or err_code}) -> chuyển nhanh sang nguồn kế tiếp.")
+                        return None
+            except Exception:
+                pass
+        if hit_vip:
+            continue
+
+        # Cách 2: Mobile JSON API (api.mp3.zing.vn)
+        if REQUESTS_AVAILABLE:
+            try:
+                req_data = json.dumps({"id": song_id}, separators=(",", ":"))
+                mob_url = (
+                    "http://api.mp3.zing.vn/api/mobile/song/getsonginfo"
+                    f"?keycode=fafd463e2131914934b73310aa34a23f&requestdata={urllib.parse.quote(req_data)}"
+                )
+                mresp = requests.get(
+                    mob_url,
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://zingmp3.vn/"},
+                    timeout=5,
+                )
+                if mresp.status_code == 200:
+                    mdata = mresp.json() or {}
+                    src_map = mdata.get("source") if isinstance(mdata.get("source"), dict) else {}
+                    cand_url = str(src_map.get("128") or src_map.get("320") or "").strip()
+                    if cand_url.startswith("//"):
+                        cand_url = "http:" + cand_url
+                    if cand_url.startswith(("http://", "https://")):
+                        remember_stream_headers(cand_url, {"User-Agent": "Mozilla/5.0", "Referer": "https://zingmp3.vn/"})
+                        print("[ZingMP3] Lấy thành công stream MP3 qua Mobile API!")
+                        return {
+                            "stream_url": cand_url,
+                            "song_name": song_title,
+                            "artist_name": song_artist,
+                            "ext": "mp3",
+                        }
+            except Exception:
+                pass
+
+        # Cách 3: Fallback yt-dlp với đường dẫn chuẩn có slug
+        if YTDLP_AVAILABLE:
+            raw_link = (song.get("link") or "").strip()
+            if raw_link.startswith("/"):
+                page_url = f"https://zingmp3.vn{raw_link}"
+            elif raw_link.startswith(("http://", "https://")):
+                page_url = raw_link
+            else:
+                slug = _slugify_vi(song_title)
+                page_url = f"https://zingmp3.vn/bai-hat/{slug}/{song_id}.html"
+            ydl_logger.last_error = ""
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(page_url, download=False)
+                stream_url = info.get("url") if isinstance(info, dict) else None
+                if stream_url:
+                    ext = (info.get("ext") or "mp3").lower()
+                    print(f"[ZingMP3] Lấy thành công stream qua yt-dlp ({ext})!")
+                    return {
+                        "stream_url": stream_url,
+                        "song_name": song_title,
+                        "artist_name": song_artist,
+                        "ext": ext,
+                    }
+            except Exception as e:
+                ydl_logger.last_error = str(e)
+
+            reason = _shorten_ytdlp_error(ydl_logger.last_error)
+        else:
+            reason = "Không lấy được link miễn phí"
+
+        vip_or_blocked_count += 1
+        print(f"[ZingMP3] '{song_title}' thất bại ({reason}).")
+        if vip_or_blocked_count >= 2:
+            print("[ZingMP3] Đã gặp 2 bài bị khóa VIP/chữ ký API -> thoát sớm sang nguồn kế tiếp.")
+            return None
+
+    print("[ZingMP3] Không lấy được luồng miễn phí (các kết quả đều yêu cầu VIP hoặc bị chặn vùng IP).")
     return None
 
 
-def _parse_nct_search_html(page_html, query, artist=""):
-    """Trích xuất danh sách bài hát từ HTML/JSON tìm kiếm Nhạc Của Tui (hỗ trợ cả link tương đối /bai-hat/...)"""
+def _get_nct_session():
+    """Khởi tạo session cookie từ trang chủ www.nhaccuatui.com"""
+    global _NCT_SESSION, _NCT_SESSION_TS
+    if not REQUESTS_AVAILABLE:
+        return None
+    with _NCT_LOCK:
+        now = time.monotonic()
+        if _NCT_SESSION is not None and (now - _NCT_SESSION_TS) < 900:
+            return _NCT_SESSION
+        sess = requests.Session()
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+            "Referer": "https://www.nhaccuatui.com/",
+            "Origin": "https://www.nhaccuatui.com",
+        })
+        try:
+            sess.get("https://www.nhaccuatui.com/", timeout=5)
+        except Exception:
+            pass
+        _NCT_SESSION = sess
+        _NCT_SESSION_TS = now
+        return sess
+
+
+def _nct_extract_stream_url_from_item(node):
+    """Trích xuất stream URL từ JSON object của NCT Graph API / Web JSON (ưu tiên streamUrls 128kbps)."""
+    if not isinstance(node, dict):
+        return ""
+    stream_urls = node.get("streamUrls") or node.get("stream_urls")
+    if isinstance(stream_urls, list) and stream_urls:
+        chosen_128 = ""
+        chosen_320 = ""
+        chosen_any = ""
+        for entry in stream_urls:
+            if isinstance(entry, str) and entry.startswith(("http://", "https://")):
+                if not chosen_any:
+                    chosen_any = entry.strip()
+            elif isinstance(entry, dict):
+                su = str(entry.get("streamUrl") or entry.get("url") or entry.get("location") or "").strip()
+                if not su.startswith(("http://", "https://")):
+                    continue
+                q = str(entry.get("quality") or entry.get("type") or "").strip().lower()
+                if q in ("128", "128k", "standard") and not chosen_128:
+                    chosen_128 = su
+                elif q in ("320", "320k", "hq") and not chosen_320:
+                    chosen_320 = su
+                elif not chosen_any:
+                    chosen_any = su
+        if chosen_128 or chosen_320 or chosen_any:
+            return chosen_128 or chosen_320 or chosen_any
+
+    for sk in ("streamUrl", "stream_url", "location", "locationHQ", "mp3", "file"):
+        sv = node.get(sk)
+        if isinstance(sv, str) and sv.startswith(("http://", "https://")):
+            return sv.strip()
+    return ""
+
+
+def _walk_nct_json_objects(node, add_cb, depth=0):
+    """Duyệt đệ quy cây JSON (Graph API / __NEXT_DATA__ / AJAX) để tìm object bài hát NCT."""
+    if depth > 14 or node is None:
+        return
+    if isinstance(node, list):
+        for item in node:
+            _walk_nct_json_objects(item, add_cb, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+
+    song_key = node.get("key") or node.get("songKey") or node.get("encodeId")
+    song_title = node.get("title") or node.get("name") or node.get("songName")
+    raw_url = node.get("url") or node.get("link") or ""
+
+    if isinstance(song_title, str) and (
+        (isinstance(song_key, str) and len(song_key) >= 6)
+        or (isinstance(raw_url, str) and "/bai-hat/" in raw_url)
+    ):
+        artist_val = ""
+        artists_field = node.get("artists") or node.get("singers")
+        if isinstance(artists_field, list):
+            names = [
+                str(a.get("name") or a.get("title") or "").strip()
+                for a in artists_field if isinstance(a, dict)
+            ]
+            artist_val = ", ".join(n for n in names if n)
+        if not artist_val:
+            artist_val = str(node.get("singer") or node.get("artist") or node.get("artistsNames") or "").strip()
+
+        if isinstance(raw_url, str) and "/bai-hat/" in raw_url:
+            target_url = raw_url
+        else:
+            slug = _slugify_vi(f"{song_title}-{artist_val}" if artist_val else song_title)
+            target_url = f"https://www.nhaccuatui.com/bai-hat/{slug}.{song_key}.html"
+
+        stream_direct = _nct_extract_stream_url_from_item(node)
+        add_cb(target_url, song_title, artist_val, stream_direct, str(song_key or ""))
+
+    for v in node.values():
+        if isinstance(v, (dict, list)):
+            _walk_nct_json_objects(v, add_cb, depth + 1)
+
+
+def _extract_nct_song_key(song_url):
+    """Trích xuất key bài hát NCT từ URL dạng .../ten-bai.{key}.html"""
+    if not song_url:
+        return ""
+    m = re.search(r'\.([A-Za-z0-9]{6,24})\.html(?:[?#]|$)', str(song_url))
+    return m.group(1) if m else ""
+
+
+def _parse_nct_search_response(raw_text, query, artist=""):
+    """
+    Trích xuất danh sách bài hát từ phản hồi của Nhạc Của Tui:
+      1) JSON từ Graph API (/api/v1/search/song, /api/v2/search/song) hoặc /ajax/search
+      2) <script id="__NEXT_DATA__"> trên trang tìm kiếm Next.js
+      3) Escaped JSON trong Next.js App Router (self.__next_f.push)
+      4) Thẻ <a href=".../bai-hat/..."> truyền thống
+    """
     standard_list = []
     derivative_list = []
     seen_urls = set()
 
-    def _add_candidate(raw_href, raw_label, raw_artist=""):
+    def _add_candidate(raw_href, raw_label, raw_artist="", direct_stream="", raw_key=""):
         if not raw_href:
             return
         href = raw_href.strip()
         if href.startswith("/"):
             full_url = "https://www.nhaccuatui.com" + href
         elif href.startswith(("http://", "https://")):
-            full_url = re.sub(r'^https?://(?:www\.|m\.)?nhaccuatui\.com/', 'https://www.nhaccuatui.com/', href, flags=re.IGNORECASE)
+            full_url = re.sub(
+                r'^https?://(?:www\.|m\.)?nhaccuatui\.com/',
+                'https://www.nhaccuatui.com/',
+                href,
+                flags=re.IGNORECASE,
+            )
         else:
             return
         full_url = full_url.split("?")[0].split("#")[0]
@@ -1241,6 +1740,7 @@ def _parse_nct_search_html(page_html, query, artist=""):
             return
 
         label = html_lib.unescape(re.sub(r'\s+', ' ', raw_label or "")).strip()
+        label = re.sub(r'\s*[-|]\s*(?:NhacCuaTui|NCT).*$', '', label, flags=re.IGNORECASE).strip()
         if not label or len(label) < 2:
             return
 
@@ -1260,35 +1760,82 @@ def _parse_nct_search_html(page_html, query, artist=""):
         seen_urls.add(full_url)
         item = {
             "url": full_url,
+            "key": raw_key or _extract_nct_song_key(full_url),
             "name": song_title,
             "artist": song_artist,
+            "stream_url": direct_stream,
         }
         if is_derivative_version(query, artist, song_title):
             derivative_list.append(item)
         else:
             standard_list.append(item)
 
-    # 1. Quét thẻ <a> chứa link bài hát (cả dạng tuyệt đối https://www.nhaccuatui.com/bai-hat/... lẫn tương đối /bai-hat/...)
-    pattern = re.compile(
-        r'<a[^>]+href=["\']((?:https?://(?:www\.|m\.)?nhaccuatui\.com)?/bai-hat/[^"\'\s<>]+\.html)["\'][^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for m in pattern.finditer(page_html or ""):
-        raw_href = m.group(1)
-        inner = re.sub(r'<[^>]+>', ' ', m.group(2))
-        inner = html_lib.unescape(re.sub(r'\s+', ' ', inner)).strip()
-        title_attr_m = re.search(r'title=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
-        full_label = html_lib.unescape(title_attr_m.group(1)).strip() if title_attr_m else inner
-        _add_candidate(raw_href, full_label)
+    text = (raw_text or "").strip()
+    if not text:
+        return [], []
 
-    # 2. Quét thêm dữ liệu JSON nhúng trong trang (nếu NCT render danh sách qua script)
-    if not standard_list and not derivative_list and page_html:
+    # 1. Phản hồi JSON thuần (/ajax/search)
+    if text.startswith("{"):
+        try:
+            jdata = json.loads(text)
+            if isinstance(jdata, dict):
+                _walk_nct_json_objects(jdata, _add_candidate)
+                if not standard_list and not derivative_list and isinstance(jdata.get("data"), str):
+                    text = jdata["data"]
+        except Exception:
+            pass
+
+    # 2. <script id="__NEXT_DATA__">
+    if not standard_list and not derivative_list:
+        next_m = re.search(
+            r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if next_m:
+            try:
+                next_json = json.loads(next_m.group(1))
+                _walk_nct_json_objects(next_json, _add_candidate)
+            except Exception:
+                pass
+
+    # 3. Thẻ <a> chứa link /bai-hat/ (có hoặc không có .html)
+    if not standard_list and not derivative_list:
+        pattern = re.compile(
+            r'<a[^>]+href=["\']((?:https?://(?:www\.|m\.)?nhaccuatui\.com)?/bai-hat/[^"\'\s<>]+)["\'][^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        for m in pattern.finditer(text):
+            raw_href = m.group(1)
+            inner = re.sub(r'<[^>]+>', ' ', m.group(2))
+            inner = html_lib.unescape(re.sub(r'\s+', ' ', inner)).strip()
+            title_attr_m = re.search(r'title=["\']([^"\']+)["\']', m.group(0), re.IGNORECASE)
+            full_label = html_lib.unescape(title_attr_m.group(1)).strip() if title_attr_m else inner
+            _add_candidate(raw_href, full_label)
+
+    # 4. Escaped JSON trong Next.js RSC (cả thứ tự key->title lẫn title->key)
+    if not standard_list and not derivative_list:
+        unescaped = text.replace('\\"', '"').replace("\\/", "/")
+        rsc_pat_1 = re.compile(
+            r'"(?:key|songKey)"\s*:\s*"([A-Za-z0-9]{6,20})"[^{}]{0,260}"(?:title|name)"\s*:\s*"([^"]{2,120})"',
+        )
+        for rm in rsc_pat_1.finditer(unescaped):
+            skey, stitle = rm.group(1), rm.group(2)
+            _add_candidate(f"https://www.nhaccuatui.com/bai-hat/{_slugify_vi(stitle)}.{skey}.html", stitle)
+
+        rsc_pat_2 = re.compile(
+            r'"(?:title|name)"\s*:\s*"([^"]{2,120})"[^{}]{0,260}"(?:key|songKey)"\s*:\s*"([A-Za-z0-9]{6,20})"',
+        )
+        for rm in rsc_pat_2.finditer(unescaped):
+            stitle, skey = rm.group(1), rm.group(2)
+            _add_candidate(f"https://www.nhaccuatui.com/bai-hat/{_slugify_vi(stitle)}.{skey}.html", stitle)
+
         json_link_pat = re.compile(
-            r'["\']((?:https?:\\?/\\?/(?:www\.|m\.)?nhaccuatui\.com)?\\?/bai-hat\\?/[^"\'\\]+\.html)["\']',
+            r'"((?:https?://(?:www\.|m\.)?nhaccuatui\.com)?/bai-hat/[^"\s]+\.html)"',
             re.IGNORECASE,
         )
-        for jm in json_link_pat.finditer(page_html):
-            clean_href = jm.group(1).replace("\\/", "/")
+        for jm in json_link_pat.finditer(unescaped):
+            clean_href = jm.group(1)
             slug = clean_href.rsplit("/", 1)[-1].split(".")[0].replace("-", " ")
             _add_candidate(clean_href, slug)
 
@@ -1300,8 +1847,119 @@ def _parse_nct_search_html(page_html, query, artist=""):
     return standard_list, derivative_list
 
 
+def _decode_search_result_url(raw_href):
+    """Giải mã URL redirect của Yahoo Search (RU=...) hoặc Bing Search (u=a1...) về URL NCT thật."""
+    href = html_lib.unescape(str(raw_href or "")).strip()
+    if not href:
+        return ""
+    if "r.search.yahoo.com" in href.lower():
+        ru_m = re.search(r'/RU=([^/]+)/R[KT]=', href)
+        if ru_m:
+            href = urllib.parse.unquote(ru_m.group(1))
+    elif "bing.com/ck/" in href.lower():
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        u_val = (qs.get("u") or [""])[0]
+        if u_val.startswith("a1") and len(u_val) > 2:
+            b64_part = u_val[2:]
+            b64_part += "=" * ((4 - len(b64_part) % 4) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode(b64_part.encode("ascii")).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    href = decoded
+            except Exception:
+                pass
+    return href
+
+
+def _search_nct_via_web_index(query, artist=""):
+    """
+    Dự phòng tìm link bài hát Nhạc Của Tui qua Yahoo Search + Bing Search (site:nhaccuatui.com/bai-hat)
+    khi API trực tiếp bị giới hạn hoặc trang web NCT render JS phía client.
+    """
+    if not REQUESTS_AVAILABLE:
+        return [], []
+
+    search_query = f"{query} {artist}".strip()
+    site_q = f"site:nhaccuatui.com/bai-hat {search_query}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+    }
+
+    standard_list = []
+    derivative_list = []
+    seen_urls = set()
+
+    def _collect_from_html(html_text):
+        for m in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text, re.IGNORECASE | re.DOTALL):
+            href = _decode_search_result_url(m.group(1))
+            if "nhaccuatui.com/bai-hat/" not in href.lower():
+                continue
+
+            full_url = re.sub(
+                r'^https?://(?:www\.|m\.)?nhaccuatui\.com/',
+                'https://www.nhaccuatui.com/',
+                href.split("?")[0].split("#")[0],
+                flags=re.IGNORECASE,
+            )
+            if not full_url.startswith("https://www.nhaccuatui.com/bai-hat/") or full_url in seen_urls:
+                continue
+
+            raw_title = re.sub(r'<[^>]+>', ' ', m.group(2))
+            raw_title = html_lib.unescape(re.sub(r'\s+', ' ', raw_title)).strip()
+            raw_title = re.sub(r'\s*[-|]\s*(?:NhacCuaTui|NCT).*$', '', raw_title, flags=re.IGNORECASE).strip()
+            if not raw_title or len(raw_title) < 2:
+                raw_title = full_url.rsplit("/", 1)[-1].split(".")[0].replace("-", " ")
+
+            if " - " in raw_title:
+                song_title, song_artist = raw_title.split(" - ", 1)
+            else:
+                song_title, song_artist = raw_title, artist or "NhacCuaTui"
+
+            song_title = song_title.strip()
+            song_artist = song_artist.strip() or artist or "NhacCuaTui"
+            if not is_title_match(query, song_title):
+                continue
+
+            seen_urls.add(full_url)
+            item = {
+                "url": full_url,
+                "key": _extract_nct_song_key(full_url),
+                "name": song_title,
+                "artist": song_artist,
+                "stream_url": "",
+            }
+            if is_derivative_version(query, artist, song_title):
+                derivative_list.append(item)
+            else:
+                standard_list.append(item)
+
+    search_engines = [
+        ("Yahoo", "https://search.yahoo.com/search", {"p": site_q, "ei": "UTF-8"}),
+        ("Bing", "https://www.bing.com/search", {"q": site_q, "setlang": "vi"}),
+    ]
+    for engine_name, engine_url, params in search_engines:
+        try:
+            resp = requests.get(engine_url, params=params, headers=headers, timeout=6)
+            if resp.status_code == 200 and resp.text:
+                _collect_from_html(resp.text)
+                if standard_list or derivative_list:
+                    print(f"[NCT] Tìm thấy qua {engine_name} Search: {len(standard_list)} bản chuẩn, {len(derivative_list)} bản remix/cover.")
+                    return standard_list, derivative_list
+        except Exception as e:
+            print(f"[NCT] Lỗi tìm kiếm {engine_name}: {e}")
+
+    return standard_list, derivative_list
+
+
 def search_nct_candidates(query, artist=""):
-    """Tìm danh sách bài hát trên Nhạc Của Tui (NCT) và phân tách (bản_chuẩn, bản_remix_cover)"""
+    """
+    Tìm danh sách bài hát trên Nhạc Của Tui (NCT):
+      1) Trực tiếp NCT Graph API (graph.nhaccuatui.com/api/v1/search/song & /api/v2/search/song)
+      2) Web AJAX & trang tìm kiếm www.nhaccuatui.com
+      3) Fallback Yahoo Search + Bing Search (site:nhaccuatui.com/bai-hat)
+    """
     if not REQUESTS_AVAILABLE:
         print("[NCT] Bỏ qua Nhạc Của Tui (thiếu thư viện requests).")
         return [], []
@@ -1309,57 +1967,184 @@ def search_nct_candidates(query, artist=""):
     search_query = f"{query} {artist}".strip()
     print(f"[NCT] Đang tìm kiếm trên Nhạc Của Tui: '{search_query}'...")
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": "https://www.nhaccuatui.com/",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
-    }
-
+    sess = _get_nct_session()
     queries_to_try = [search_query]
     if artist and query.strip() and query.strip().lower() != search_query.lower():
         queries_to_try.append(query.strip())
 
-    # Chỉ dùng www.nhaccuatui.com (tránh m.nhaccuatui.com vì chứng chỉ SSL bị lỗi Hostname mismatch)
-    for q_try in queries_to_try:
-        s_url = f"https://www.nhaccuatui.com/tim-kiem/bai-hat?q={urllib.parse.quote(q_try)}"
-        try:
-            resp = requests.get(s_url, headers=headers, timeout=6)
-            if resp.status_code == 200 and resp.text:
-                std_list, deriv_list = _parse_nct_search_html(resp.text, query, artist)
-                if std_list or deriv_list:
-                    print(f"[NCT] Tìm thấy {len(std_list)} bản chuẩn, {len(deriv_list)} bản remix/cover.")
-                    return std_list, deriv_list
-        except Exception as e:
-            print(f"[NCT] Lỗi tìm kiếm ({s_url}): {e}")
+    graph_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nhaccuatui.com/",
+        "Origin": "https://www.nhaccuatui.com",
+    }
 
-    print(f"[NCT] Không tìm thấy bài hát phù hợp cho '{search_query}'.")
+    last_status = None
+    for q_try in queries_to_try:
+        q_enc = urllib.parse.quote(q_try)
+        endpoints = [
+            (
+                f"https://graph.nhaccuatui.com/api/v1/search/song?keyword={q_enc}&page=1&size=10",
+                graph_headers,
+            ),
+            (
+                f"https://graph.nhaccuatui.com/api/v2/search/song?keyword={q_enc}&page=1&size=10",
+                graph_headers,
+            ),
+            (
+                f"https://www.nhaccuatui.com/ajax/search?q={q_enc}",
+                {"Accept": "application/json, text/javascript, */*; q=0.01", "X-Requested-With": "XMLHttpRequest"},
+            ),
+            (
+                f"https://www.nhaccuatui.com/tim-kiem/bai-hat?q={q_enc}",
+                {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            ),
+            (
+                f"https://www.nhaccuatui.com/tim-kiem?q={q_enc}",
+                {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+            ),
+        ]
+        for s_url, extra_hdrs in endpoints:
+            try:
+                resp = sess.get(s_url, headers=extra_hdrs, timeout=6)
+                last_status = resp.status_code
+                if resp.status_code == 200 and resp.text:
+                    std_list, deriv_list = _parse_nct_search_response(resp.text, query, artist)
+                    if std_list or deriv_list:
+                        src_tag = "Graph API" if "graph.nhaccuatui.com" in s_url else "NCT Web"
+                        print(f"[NCT] Tìm thấy qua {src_tag}: {len(std_list)} bản chuẩn, {len(deriv_list)} bản remix/cover.")
+                        return std_list, deriv_list
+            except Exception as e:
+                print(f"[NCT] Lỗi kết nối ({s_url.split('?')[0]}): {e}")
+
+    # Fallback: Yahoo Search + Bing Search (site:nhaccuatui.com/bai-hat)
+    std_list, deriv_list = _search_nct_via_web_index(query, artist)
+    if std_list or deriv_list:
+        return std_list, deriv_list
+
+    status_note = f" (HTTP {last_status})" if last_status and last_status != 200 else ""
+    print(f"[NCT] Không tìm thấy bài hát phù hợp cho '{search_query}'{status_note}.")
     return [], []
 
 
-def _extract_nct_direct_xml(song_url, headers):
-    """Dự phòng trích xuất link MP3 từ xmlURL trong trang bài hát Nhạc Của Tui"""
-    try:
-        page_resp = requests.get(song_url, headers=headers, timeout=6)
-        if page_resp.status_code != 200:
-            return None
-        xml_m = re.search(r'player\.peConfig\.xmlURL\s*=\s*["\']([^"\']+)["\']', page_resp.text)
-        if not xml_m:
-            return None
-        xml_url = xml_m.group(1).strip()
-        xml_resp = requests.get(xml_url, headers=headers, timeout=6)
-        if xml_resp.status_code != 200:
-            return None
-        loc_m = re.search(r'<location>\s*(?:<!\[CDATA\[)?(https?://[^\]<\s]+)', xml_resp.text)
-        if loc_m:
-            return loc_m.group(1).strip()
-    except Exception:
-        pass
-    return None
+def _extract_nct_stream_3_layers(song_url, song_key, headers):
+    """
+    Tự giải mã luồng âm thanh NCT theo 3 lớp độc lập TRƯỚC KHI dùng yt-dlp:
+      Lớp 1: Gọi NCT Graph API (graph.nhaccuatui.com/api/v1/song/{key})
+      Lớp 2: Gọi trình phát XML HTML5 (/flash/xml?html5=true&key1={key})
+      Lớp 3: Quét trực tiếp URL CDN nixcdn.com (hoặc streamUrl / xmlURL) trong trang bài hát
+    Trả về (stream_url, layer_name) hoặc (None, None).
+    """
+    if not REQUESTS_AVAILABLE:
+        return None, None
+
+    sess = _get_nct_session()
+    key = (song_key or _extract_nct_song_key(song_url)).strip()
+
+    # Lớp 1: graph.nhaccuatui.com/api/v1/song/{key}
+    if key:
+        try:
+            g_resp = sess.get(
+                f"https://graph.nhaccuatui.com/api/v1/song/{key}",
+                headers={
+                    "User-Agent": headers.get("User-Agent", "Mozilla/5.0"),
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": "https://www.nhaccuatui.com/",
+                },
+                timeout=6,
+            )
+            if g_resp.status_code == 200 and g_resp.text:
+                g_json = g_resp.json() or {}
+                found_urls = []
+
+                def _walk_graph(node, depth=0):
+                    if depth > 8 or node is None:
+                        return
+                    if isinstance(node, dict):
+                        su = _nct_extract_stream_url_from_item(node)
+                        if su:
+                            found_urls.append(su)
+                        for v in node.values():
+                            _walk_graph(v, depth + 1)
+                    elif isinstance(node, list):
+                        for item in node:
+                            _walk_graph(item, depth + 1)
+
+                _walk_graph(g_json)
+                if found_urls:
+                    return found_urls[0], "Graph API v1"
+        except Exception:
+            pass
+
+    # Lớp 2: Trình phát XML HTML5 (/flash/xml?html5=true&key1={key})
+    if key:
+        try:
+            xml_url = f"https://www.nhaccuatui.com/flash/xml?html5=true&key1={key}"
+            x_resp = sess.get(xml_url, headers=headers, timeout=6)
+            if x_resp.status_code == 200 and x_resp.text:
+                loc_m = re.search(
+                    r'<location>\s*(?:<!\[CDATA\[)?(https?://[^\]<\s]+)',
+                    x_resp.text,
+                    re.IGNORECASE,
+                )
+                if loc_m:
+                    return loc_m.group(1).strip(), "XML HTML5"
+                cdn_m = re.search(
+                    r'https?://[^"\'\s<>\\]+nixcdn\.com/[^"\'\s<>\\]+\.(?:mp3|m4a)(?:\?[^"\'\s<>\\]*)?',
+                    x_resp.text,
+                    re.IGNORECASE,
+                )
+                if cdn_m:
+                    return cdn_m.group(0).strip(), "XML HTML5 CDN"
+        except Exception:
+            pass
+
+    # Lớp 3: Quét trực tiếp URL CDN nixcdn.com trong trang bài hát
+    if song_url:
+        try:
+            page_resp = sess.get(song_url, headers=headers, timeout=6)
+            if page_resp.status_code == 200 and page_resp.text:
+                html_txt = page_resp.text
+                unescaped = html_txt.replace('\\"', '"').replace("\\/", "/")
+                cdn_m = re.search(
+                    r'https?://[^"\'\s<>\\]+nixcdn\.com/[^"\'\s<>\\]+\.(?:mp3|m4a)(?:\?[^"\'\s<>\\]*)?',
+                    unescaped,
+                    re.IGNORECASE,
+                )
+                if cdn_m:
+                    return cdn_m.group(0).strip(), "Trang bài hát (nixcdn.com)"
+
+                stream_json_m = re.search(
+                    r'"(?:streamUrl|stream_url|location|mp3)"\s*:\s*"(https?://[^"]+)"',
+                    unescaped,
+                    re.IGNORECASE,
+                )
+                if stream_json_m:
+                    cand = stream_json_m.group(1).strip()
+                    if ".mp3" in cand.lower() or ".m4a" in cand.lower() or "nixcdn" in cand.lower():
+                        return cand, "Trang bài hát (JSON)"
+
+                xml_m = re.search(r'player\.peConfig\.xmlURL\s*=\s*["\']([^"\']+)["\']', html_txt)
+                if xml_m:
+                    x_url = xml_m.group(1).strip()
+                    x_resp = sess.get(x_url, headers=headers, timeout=6)
+                    if x_resp.status_code == 200:
+                        loc_m = re.search(r'<location>\s*(?:<!\[CDATA\[)?(https?://[^\]<\s]+)', x_resp.text)
+                        if loc_m:
+                            return loc_m.group(1).strip(), "Trang bài hát (xmlURL)"
+        except Exception:
+            pass
+
+    return None, None
 
 
 def resolve_nct_song_list(song_list, query, artist=""):
-    """Trích xuất luồng âm thanh từ danh sách ứng viên Nhạc Của Tui (yt-dlp + fallback xmlURL)"""
+    """
+    Trích xuất luồng âm thanh từ danh sách ứng viên Nhạc Của Tui:
+      1) Dùng sẵn streamUrls từ JSON tìm kiếm nếu có
+      2) Tự giải mã 3 lớp độc lập (Graph API /song/{key} -> XML HTML5 -> quét nixcdn.com)
+      3) Fallback yt-dlp nếu cả 3 lớp đều không lấy được
+    """
     if not song_list:
         return None
 
@@ -1367,56 +2152,63 @@ def resolve_nct_song_list(song_list, query, artist=""):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": "https://www.nhaccuatui.com/",
     }
+    ydl_logger = _QuietYdlLogger()
     ydl_opts = {
-        'format': 'bestaudio/best',
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'logger': _QuietYdlLogger(),
-        'socket_timeout': 8,
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "logger": ydl_logger,
+        "http_headers": headers,
+        "socket_timeout": 8,
     }
 
     for song in song_list[:4]:
         song_url = song.get("url")
+        song_key = song.get("key") or _extract_nct_song_key(song_url)
         song_title = song.get("name") or query
         song_artist = song.get("artist") or artist or "NhacCuaTui"
-        if not song_url:
+        if not song_url and not song_key:
             continue
 
         print(f"[NCT] Kiểm tra bài hát: '{song_title}' - {song_artist}")
-        stream_url = None
+        stream_url = (song.get("stream_url") or "").strip() or None
         ext = "mp3"
+        layer_used = "Search JSON"
+        ydl_logger.last_error = ""
 
-        if YTDLP_AVAILABLE:
+        # Tự giải mã 3 lớp độc lập trước khi dùng yt-dlp
+        if not stream_url:
+            stream_url, resolved_layer = _extract_nct_stream_3_layers(song_url, song_key, headers)
+            if resolved_layer:
+                layer_used = resolved_layer
+
+        # Chỉ dùng yt-dlp làm lớp cuối nếu cả 3 lớp trên không có
+        if not stream_url and YTDLP_AVAILABLE and song_url:
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(song_url, download=False)
                 if isinstance(info, dict) and info.get("url"):
                     stream_url = info.get("url")
                     ext = (info.get("ext") or "mp3").lower()
-            except Exception:
+                    layer_used = "yt-dlp"
+            except Exception as e:
+                ydl_logger.last_error = str(e)
                 stream_url = None
 
-        if not stream_url and REQUESTS_AVAILABLE:
-            stream_url = _extract_nct_direct_xml(song_url, headers)
-            if stream_url:
-                ext = "mp3" if ".mp3" in stream_url.lower() else "m4a"
-
         if stream_url:
+            if ".m4a" in stream_url.lower():
+                ext = "m4a"
             remember_stream_headers(stream_url, headers)
-            try:
-                dur = int(float((info or {}).get("duration") or 0)) if YTDLP_AVAILABLE else 0
-            except (TypeError, ValueError):
-                dur = 0
-            print(f"[NCT] Lấy thành công stream ({ext}, {dur}s): '{song_title}'")
+            print(f"[NCT] Lấy thành công stream ({ext}, lớp={layer_used}): '{song_title}'")
             return {
                 "stream_url": stream_url,
                 "song_name": song_title,
                 "artist_name": song_artist,
                 "ext": ext,
-                "duration": dur,
             }
-        print(f"[NCT] '{song_title}' yêu cầu VIP hoặc chưa có luồng miễn phí, thử bài kế tiếp...")
+        reason = _shorten_ytdlp_error(ydl_logger.last_error) if ydl_logger.last_error else "VIP hoặc không tìm thấy stream"
+        print(f"[NCT] '{song_title}' không lấy được ({reason}), thử bài kế tiếp...")
 
     print("[NCT] Không lấy được luồng miễn phí từ các kết quả Nhạc Của Tui.")
     return None
@@ -1483,16 +2275,11 @@ def search_soundcloud_split(query, artist=""):
         remember_stream_headers(stream_u, entry.get('http_headers'))
         title = entry.get('title') or query
         uploader = entry.get('uploader') or artist or "SoundCloud"
-        try:
-            dur = int(float(entry.get('duration') or 0))
-        except (TypeError, ValueError):
-            dur = 0
         return {
             "audio_url": stream_u,
             "title": title,
             "safe_title": sanitize_filename(title),
             "artist": uploader,
-            "duration": dur,
         }
 
     std_res = format_sc(_pick_best_entry(standard_entries, query))
@@ -1533,17 +2320,12 @@ def search_soundcloud_cover_fallback(query, artist=""):
         if chosen:
             title = chosen.get('title') or query
             uploader = chosen.get('uploader') or "SoundCloud"
-            try:
-                dur = int(float(chosen.get('duration') or 0))
-            except (TypeError, ValueError):
-                dur = 0
-            print(f"[SoundCloud] Tìm thấy bản cover: {title} ({uploader}, {dur}s)")
+            print(f"[SoundCloud] Tìm thấy bản cover: {title} ({uploader})")
             return {
                 "audio_url": chosen.get('url'),
                 "title": title,
                 "safe_title": sanitize_filename(title),
                 "artist": uploader,
-                "duration": dur,
             }
     except Exception as e:
         print(f"[SoundCloud] Lỗi tìm bản cover: {e}")
@@ -1647,16 +2429,11 @@ def search_youtube_split(query, artist=""):
                 remember_stream_headers(stream_u, detail.get('http_headers'))
                 title = detail.get('title') or candidate.get('title') or query
                 uploader = detail.get('uploader') or candidate.get('uploader') or artist or "YouTube"
-                try:
-                    dur = int(float(detail.get('duration') or candidate.get('duration') or 0))
-                except (TypeError, ValueError):
-                    dur = 0
                 return {
                     "audio_url": stream_u,
                     "title": title,
                     "safe_title": sanitize_filename(title),
                     "artist": uploader,
-                    "duration": dur,
                 }
         except Exception as e:
             ydl_logger.last_error = str(e)
@@ -1729,7 +2506,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             _, cookie_label, _ = get_youtube_cookie_status()
             self.send_json({
                 "success": True,
-                "config": SERVER_CONFIG,
+                "config": get_public_server_config(),
                 "youtube_cookies_status": cookie_label or "Chưa nạp",
             })
             return
@@ -1763,7 +2540,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             self.handle_proxy_stream(query)
             return
 
-        if path == "/gemini_ask":
+        if path in ("/gemini_ask", "/ai_ask"):
             self.handle_gemini_ask(query)
             return
 
@@ -1771,6 +2548,22 @@ class MusicServerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/gemini_ask", "/ai_ask"):
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(min(content_len, 65536))
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception as e:
+                self.send_json({"success": False, "message": f"Invalid JSON: {e}"}, status_code=400)
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            for key_name in ("q", "question", "provider", "model", "custom_url", "fallback"):
+                if key_name in body and body[key_name] is not None:
+                    mapped = "q" if key_name == "question" else key_name
+                    query[mapped] = [str(body[key_name])]
+            self.handle_gemini_ask(query)
+            return
+
         if parsed.path != "/config":
             self.send_error(404, "Endpoint not found")
             return
@@ -1786,13 +2579,13 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         if data.get("clear_youtube_cookies"):
             clear_youtube_cookies()
             print("[Cookies] Đã xóa YouTube cookies tạm.")
-            self.send_json({"success": True, "message": "Đã xóa YouTube cookies.", "config": SERVER_CONFIG})
+            self.send_json({"success": True, "message": "Đã xóa YouTube cookies.", "config": get_public_server_config()})
             return
 
         if "youtube_cookies" in data:
             ok, msg = save_youtube_cookies(str(data.get("youtube_cookies") or ""))
             print(f"[Cookies] {msg}")
-            self.send_json({"success": ok, "message": msg, "config": SERVER_CONFIG}, status_code=(200 if ok else 400))
+            self.send_json({"success": ok, "message": msg, "config": get_public_server_config()}, status_code=(200 if ok else 400))
             return
 
         if "online_server_url" in data:
@@ -1808,43 +2601,257 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         if "enable_lyrics" in data:
             SERVER_CONFIG["enable_lyrics"] = bool(data["enable_lyrics"])
 
+        # Cấu hình nguồn AI trả lời
+        if "ai_provider" in data:
+            SERVER_CONFIG["ai_provider"] = _normalize_ai_provider(data["ai_provider"])
+        if "ai_fallback_order" in data:
+            SERVER_CONFIG["ai_fallback_order"] = _parse_source_list(
+                data["ai_fallback_order"], ALL_AI_PROVIDERS, ALL_AI_PROVIDERS
+            )
+        if "ai_disabled_providers" in data:
+            SERVER_CONFIG["ai_disabled_providers"] = _parse_disabled_sources(
+                data["ai_disabled_providers"], ALL_AI_PROVIDERS
+            )
+        if "ai_enable_fallback" in data:
+            SERVER_CONFIG["ai_enable_fallback"] = bool(data["ai_enable_fallback"])
+        if "ai_custom_url" in data:
+            SERVER_CONFIG["ai_custom_url"] = str(data["ai_custom_url"] or "").strip().rstrip("/")
+        if isinstance(data.get("ai_models"), dict):
+            for k, v in data["ai_models"].items():
+                if k in AI_PROVIDER_SPECS:
+                    clean_m = str(v or "").strip()
+                    SERVER_CONFIG["ai_models"][k] = clean_m or AI_PROVIDER_SPECS[k]["default_model"]
+        if isinstance(data.get("ai_set_key"), dict):
+            kp = str(data["ai_set_key"].get("provider") or "").strip().lower()
+            kv = str(data["ai_set_key"].get("api_key") or "").strip()
+            if kp in AI_PROVIDER_SPECS and kv:
+                SERVER_CONFIG.setdefault("ai_keys", {})[kp] = kv
+        if isinstance(data.get("ai_clear_key"), dict):
+            kp = str(data["ai_clear_key"].get("provider") or "").strip().lower()
+            if kp in SERVER_CONFIG.get("ai_keys", {}):
+                SERVER_CONFIG["ai_keys"].pop(kp, None)
+
         save_server_config()
         print(
             f"[Config] Đã cập nhật: priority={SERVER_CONFIG['search_priority']}, "
-            f"order={SERVER_CONFIG['source_order']}, disabled={SERVER_CONFIG['disabled_sources']}, "
+            f"ai_provider={SERVER_CONFIG['ai_provider']}, ai_fallback={SERVER_CONFIG['ai_enable_fallback']}, "
             f"cache={SERVER_CONFIG['enable_cache']}, lyrics={SERVER_CONFIG['enable_lyrics']}"
         )
-        self.send_json({"success": True, "config": SERVER_CONFIG})
+        self.send_json({"success": True, "config": get_public_server_config()})
+
+    @staticmethod
+    def _extract_http_error(err):
+        if isinstance(err, urllib.error.HTTPError):
+            detail = ""
+            try:
+                raw_err = err.read().decode("utf-8", errors="replace")
+                parsed_err = json.loads(raw_err)
+                msg = (parsed_err.get("error") or {}).get("message") or parsed_err.get("message")
+                if msg:
+                    detail = str(msg)
+                else:
+                    detail = raw_err[:200]
+            except Exception:
+                detail = str(err)
+            return f"HTTP {err.code}: {detail}"
+        return str(err)
+
+    @staticmethod
+    def _resolve_openai_chat_url(raw_url):
+        u = str(raw_url or "").strip().rstrip("/")
+        if not u:
+            return ""
+        if "/chat/completions" in u:
+            return u
+        return u + "/chat/completions"
+
+    def _query_single_ai(self, provider, q, model_override="", custom_url_override=""):
+        spec = AI_PROVIDER_SPECS.get(provider)
+        if not spec:
+            return None, f"Nguồn AI không hợp lệ: {provider}", ""
+
+        api_key, _ = _resolve_ai_key(provider)
+        model = (
+            model_override.strip()
+            or (SERVER_CONFIG.get("ai_models") or {}).get(provider, "").strip()
+            or spec["default_model"]
+        )
+
+        if spec["requires_key"] and not api_key:
+            return None, f"Chưa cấu hình {spec['env_var']} hoặc API Key cho {spec['label']}", model
+
+        try:
+            if provider == "gemini":
+                candidate_models = [model]
+                if model != spec["default_model"]:
+                    candidate_models.append(spec["default_model"])
+
+                last_gem_err = "Gemini không phản hồi"
+                for idx_m, try_model in enumerate(candidate_models):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{try_model}:generateContent?key={api_key}"
+                    gen_cfg = {"temperature": 0.7, "maxOutputTokens": 1024}
+                    if "gemini-3" in try_model or "gemini-4" in try_model:
+                        gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+                    elif "gemini-2.5" in try_model:
+                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                    payload = {
+                        "systemInstruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]},
+                        "contents": [{"parts": [{"text": q}]}],
+                        "generationConfig": gen_cfg,
+                    }
+                    req_data = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(
+                        url,
+                        data=req_data,
+                        headers={"Content-Type": "application/json", "User-Agent": "XiaoZhi-AI-Server/2.0"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as he:
+                        last_gem_err = self._extract_http_error(he)
+                        if he.code == 404 and idx_m + 1 < len(candidate_models):
+                            print(f"[AI Ask] Gemini model '{try_model}' trả 404 -> thử '{candidate_models[idx_m + 1]}'")
+                            continue
+                        return None, last_gem_err, try_model
+
+                    parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+                    text_chunks = [
+                        p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                    ]
+                    answer = "".join(text_chunks).strip()
+                    if not answer:
+                        return None, "Gemini trả về nội dung rỗng", try_model
+                    return answer, None, try_model
+                return None, last_gem_err, model
+
+            if provider == "pollinations" and not api_key:
+                prompt = f"Trả lời ngắn gọn bằng tiếng Việt (2-5 câu): {q}"
+                encoded = urllib.parse.quote(prompt, safe="")
+                candidate_urls = [
+                    f"https://gen.pollinations.ai/text/{encoded}?model={urllib.parse.quote(model or 'openai')}",
+                    f"https://text.pollinations.ai/{encoded}?model={urllib.parse.quote(model or 'openai')}",
+                ]
+                last_err = None
+                for purl in candidate_urls:
+                    try:
+                        req = urllib.request.Request(purl, headers={"User-Agent": "XiaoZhi-AI-Server/2.0"})
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            txt = resp.read().decode("utf-8", errors="replace").strip()
+                        if txt.startswith("{"):
+                            try:
+                                maybe_err = json.loads(txt)
+                                if maybe_err.get("error"):
+                                    last_err = str(maybe_err.get("error"))
+                                    continue
+                            except Exception:
+                                pass
+                        if txt:
+                            return txt, None, model or "openai"
+                    except Exception as pe:
+                        last_err = self._extract_http_error(pe)
+                return None, last_err or "Pollinations không phản hồi", model
+
+            endpoint = (
+                self._resolve_openai_chat_url(custom_url_override or SERVER_CONFIG.get("ai_custom_url", ""))
+                if provider == "custom"
+                else spec.get("endpoint", "")
+            )
+            if not endpoint:
+                return None, "Chưa cấu hình Custom Endpoint URL", model
+
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": AI_SYSTEM_PROMPT},
+                    {"role": "user", "content": q},
+                ],
+                "temperature": 0.7,
+                "max_tokens": 900,
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "XiaoZhi-AI-Server/2.0",
+            }
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            if "openrouter.ai" in endpoint:
+                headers["X-Title"] = "XiaoZhi-ESP32"
+
+            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = (((data.get("choices") or [{}])[0]).get("message") or {})
+            answer = str(msg.get("content") or "").strip()
+            if not answer:
+                return None, f"{spec['label']} trả về nội dung rỗng", model
+            return answer, None, model
+        except Exception as e:
+            return None, self._extract_http_error(e), model
 
     def handle_gemini_ask(self, query):
         q = query.get("q", [""])[0].strip()
-        model = query.get("model", ["gemini-2.5-flash"])[0].strip()
         if not q:
             self.send_json({"success": False, "message": "Missing question 'q'"}, 400)
             return
 
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            self.send_json({"success": False, "message": "GEMINI_API_KEY chưa được cấu hình"}, 500)
-            return
+        req_provider = _normalize_ai_provider(query.get("provider", [""])[0] or SERVER_CONFIG.get("ai_provider", "auto"))
+        req_model = query.get("model", [""])[0].strip()
+        req_custom_url = query.get("custom_url", [""])[0].strip()
+        fb_param = query.get("fallback", [""])[0].strip().lower()
+        allow_fallback = (
+            fb_param in ("1", "true", "yes")
+            if fb_param
+            else bool(SERVER_CONFIG.get("ai_enable_fallback", True))
+        )
 
-        print(f"\n[Gemini AI] Nhận câu hỏi: '{q}' (Model: {model})")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": q}]}],
-            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800}
-        }
-        try:
-            req_data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"})
-            resp = urllib.request.urlopen(req, timeout=15)
-            data = json.loads(resp.read().decode("utf-8"))
-            answer = data["candidates"][0]["content"]["parts"][0]["text"]
-            print(f"[Gemini AI] Trả lời thành công: '{answer[:80]}...'")
-            self.send_json({"success": True, "answer": answer, "source": f"Google {model}"})
-        except Exception as e:
-            print(f"[Gemini AI] Lỗi truy vấn: {e}")
-            self.send_json({"success": False, "message": str(e)}, 500)
+        order = _parse_source_list(SERVER_CONFIG.get("ai_fallback_order"), ALL_AI_PROVIDERS, ALL_AI_PROVIDERS)
+        disabled = set(SERVER_CONFIG.get("ai_disabled_providers") or [])
+
+        candidates = []
+        if req_provider != "auto":
+            candidates.append(req_provider)
+            if allow_fallback:
+                for p in order:
+                    if p != req_provider and p not in disabled:
+                        candidates.append(p)
+        else:
+            for p in order:
+                if p not in disabled:
+                    candidates.append(p)
+            if not candidates:
+                candidates = list(ALL_AI_PROVIDERS)
+
+        print(f"\n[AI Ask] Câu hỏi: '{q}' | provider={req_provider} | ứng viên={candidates}")
+        attempts = []
+        for idx, prov in enumerate(candidates):
+            model_arg = req_model if (idx == 0 and req_provider != "auto") else ""
+            answer, err, used_model = self._query_single_ai(prov, q, model_arg, req_custom_url)
+            spec = AI_PROVIDER_SPECS.get(prov, {})
+            if answer:
+                src_label = f"{spec.get('label', prov)} ({used_model})" if used_model else spec.get("label", prov)
+                print(f"[AI Ask] Trả lời thành công từ {src_label}: '{answer[:80]}...'")
+                self.send_json({
+                    "success": True,
+                    "answer": answer,
+                    "provider": prov,
+                    "model": used_model,
+                    "source": src_label,
+                    "attempts": attempts,
+                })
+                return
+            attempts.append({"provider": prov, "error": err})
+            print(f"[AI Ask] {prov} thất bại: {err}")
+
+        summary = "; ".join(f"{a['provider']}: {a['error']}" for a in attempts[:4])
+        self.send_json(
+            {
+                "success": False,
+                "message": summary or "Không có nguồn AI nào khả dụng",
+                "attempts": attempts,
+            },
+            500,
+        )
 
     def handle_stream_pcm(self, query):
         song = query.get("song", [""])[0].strip()
@@ -1885,9 +2892,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             local_file = search_local_music(song, artist)
             if not local_file:
                 return False
-            local_path = os.path.join(MUSIC_DIR, local_file)
-            dur_sec = probe_audio_duration(local_path)
-            print(f"[Local] Đã tìm thấy bài hát local: {local_file} ({dur_sec}s)")
+            print(f"[Local] Đã tìm thấy bài hát local: {local_file}")
             audio_url = f"{base_url}/audio/{urllib.parse.quote(local_file)}"
             local_stem = os.path.splitext(local_file)[0]
             lyric_url = resolve_lyrics(song or local_stem, artist, local_file)
@@ -1899,7 +2904,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                 "source": "local",
                 "song_name": local_stem,
                 "artist_name": artist or "Local Library",
-                "duration": dur_sec,
             })
             return True
 
@@ -1932,7 +2936,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": up["source"],
                                 "song_name": up["song_name"],
                                 "artist_name": up["artist_name"],
-                                "duration": int(up.get("duration") or 0),
                             }
                             if not is_derivative_version(song, artist, up["song_name"]):
                                 return send_track_payload(payload)
@@ -1952,7 +2955,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "jiosaavn",
                             "song_name": js_std['title'] or song,
                             "artist_name": js_std['artist'] or artist or "JioSaavn",
-                            "duration": int(js_std.get("duration") or 0),
                         })
                     if js_deriv:
                         proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(js_deriv['audio_url'])}&title={urllib.parse.quote(js_deriv['safe_title'] or js_deriv['title'] or song)}&transcode=mp3"
@@ -1961,7 +2963,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "song_name": js_deriv['title'] or song,
                             "artist_name": js_deriv['artist'] or artist or "JioSaavn",
                             "cache_key": js_deriv['safe_title'] or js_deriv['title'] or song,
-                            "duration": int(js_deriv.get("duration") or 0),
                         }
 
                 elif src == "zingmp3":
@@ -1985,7 +2986,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
-                            "duration": int(zing_hit.get("duration") or 0),
                         })
 
                 elif src == "nct":
@@ -2009,7 +3009,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "nct",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "NhacCuaTui",
-                            "duration": int(nct_hit.get("duration") or 0),
                         })
 
                 elif src == "soundcloud":
@@ -2026,7 +3025,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": "soundcloud",
                                 "song_name": sc_std['title'] or song,
                                 "artist_name": sc_std['artist'] or artist or "SoundCloud",
-                                "duration": int(sc_std.get("duration") or 0),
                             })
                         if sc_deriv:
                             proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(sc_deriv['audio_url'])}&title={urllib.parse.quote(sc_deriv['safe_title'] or sc_deriv['title'] or song)}&transcode=mp3"
@@ -2035,7 +3033,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "song_name": sc_deriv['title'] or song,
                                 "artist_name": sc_deriv['artist'] or artist or "SoundCloud",
                                 "cache_key": sc_deriv['safe_title'] or sc_deriv['title'] or song,
-                                "duration": int(sc_deriv.get("duration") or 0),
                             }
 
                 elif src == "youtube":
@@ -2052,7 +3049,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "source": "youtube",
                                 "song_name": yt_std['title'] or song,
                                 "artist_name": yt_std['artist'] or artist or "YouTube",
-                                "duration": int(yt_std.get("duration") or 0),
                             })
                         if yt_deriv:
                             proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_deriv['audio_url'])}&title={urllib.parse.quote(yt_deriv['safe_title'] or yt_deriv['title'] or song)}&transcode=mp3"
@@ -2061,7 +3057,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                                 "song_name": yt_deriv['title'] or song,
                                 "artist_name": yt_deriv['artist'] or artist or "YouTube",
                                 "cache_key": yt_deriv['safe_title'] or yt_deriv['title'] or song,
-                                "duration": int(yt_deriv.get("duration") or 0),
                             }
 
             # -------------------------------------------------
@@ -2083,7 +3078,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         "source": "jiosaavn",
                         "song_name": item["song_name"],
                         "artist_name": item["artist_name"],
-                        "duration": int(item.get("duration") or 0),
                     })
 
                 elif src == "zingmp3" and zing_deferred_candidates:
@@ -2105,7 +3099,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "zingmp3",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "Online V-Pop",
-                            "duration": int(zing_hit.get("duration") or 0),
                         })
 
                 elif src == "nct" and nct_deferred_candidates:
@@ -2127,7 +3120,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "nct",
                             "song_name": song_title or song,
                             "artist_name": song_artist or artist or "NhacCuaTui",
-                            "duration": int(nct_hit.get("duration") or 0),
                         })
 
                 elif src == "soundcloud":
@@ -2142,7 +3134,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "soundcloud",
                             "song_name": item["song_name"],
                             "artist_name": item["artist_name"],
-                            "duration": int(item.get("duration") or 0),
                         })
                     sc_cov = search_soundcloud_cover_fallback(song, artist)
                     if sc_cov:
@@ -2156,7 +3147,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             "source": "soundcloud",
                             "song_name": sc_cov['title'] or song,
                             "artist_name": sc_cov['artist'],
-                            "duration": int(sc_cov.get("duration") or 0),
                         })
 
                 elif src == "youtube" and "youtube" in deferred_payloads:
@@ -2170,7 +3160,6 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         "source": "youtube",
                         "song_name": item["song_name"],
                         "artist_name": item["artist_name"],
-                        "duration": int(item.get("duration") or 0),
                     })
 
             return False
@@ -2510,7 +3499,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         local_ip = get_local_ip()
         songs = [f for f in os.listdir(MUSIC_DIR) if f.lower().endswith(LOCAL_AUDIO_EXTENSIONS)]
         ffmpeg_ready = bool(get_ffmpeg_bin())
-        cfg_json = json.dumps(SERVER_CONFIG, ensure_ascii=False)
+        cfg_json = json.dumps(get_public_server_config(), ensure_ascii=False)
         upstream_display = SERVER_CONFIG.get("online_server_url") or "(Chưa cài - dùng nguồn miễn phí tích hợp)"
         priority_display = "Ưu tiên Online trước → Fallback Local" if SERVER_CONFIG.get("search_priority") != "local_first" else "Ưu tiên Local trước → Fallback Online"
         cache_enabled = bool(SERVER_CONFIG.get("enable_cache", False))
@@ -2534,23 +3523,27 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         .feature-tag {{ display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 4px; margin-left: 8px; font-weight: bold; }}
         .tag-active {{ background: #0284c7; color: white; }}
         .tag-inactive {{ background: #64748b; color: #cbd5e1; }}
-        input[type=text], select, textarea {{ padding: 10px; width: 68%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; font-family: inherit; }}
+        input[type=text], input[type=password], select, textarea {{ padding: 10px; width: 68%; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: white; font-size: 14px; margin-bottom: 8px; font-family: inherit; }}
         textarea {{ width: 95%; font-family: monospace; font-size: 12px; resize: vertical; }}
         button {{ padding: 10px 18px; border-radius: 6px; border: none; background: #38bdf8; color: #000; font-weight: bold; cursor: pointer; }}
         button:hover {{ background: #7dd3fc; }}
         button.btn-secondary {{ background: #475569; color: #f8fafc; margin-left: 6px; }}
         button.btn-secondary:hover {{ background: #64748b; }}
-        .order-list {{ list-style: none; padding: 0; margin: 8px 0 12px 0; max-width: 580px; }}
-        .order-item {{ display: flex; align-items: center; justify-content: space-between; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; }}
+        button.btn-danger {{ background: #ef4444; color: #fff; margin-left: 6px; }}
+        button.btn-danger:hover {{ background: #dc2626; }}
+        .order-list {{ list-style: none; padding: 0; margin: 8px 0 12px 0; max-width: 620px; }}
+        .order-item {{ display: flex; align-items: center; justify-content: space-between; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 12px; margin-bottom: 6px; gap: 8px; }}
         .order-item.disabled {{ opacity: 0.55; }}
-        .order-left {{ display: flex; align-items: center; gap: 10px; }}
+        .order-left {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
         .order-rank {{ display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 50%; background: #0284c7; color: #fff; font-size: 12px; font-weight: bold; }}
         .order-btns button {{ padding: 4px 10px; font-size: 12px; margin-left: 4px; background: #334155; color: #f8fafc; }}
         .order-btns button:hover:not(:disabled) {{ background: #475569; }}
         .order-btns button:disabled {{ opacity: 0.35; cursor: not-allowed; }}
         details {{ margin-top: 12px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 10px 12px; }}
         summary {{ cursor: pointer; font-weight: bold; color: #38bdf8; }}
-        #testResult, #cfgStatus, #cookieStatus {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
+        #testResult, #cfgStatus, #cookieStatus, #aiCfgStatus, #aiTestResult {{ margin-top: 10px; background: #1e293b; padding: 10px; border-radius: 6px; font-family: monospace; white-space: pre-wrap; }}
+        a.ext-link {{ color: #7dd3fc; text-decoration: none; font-size: 12px; }}
+        a.ext-link:hover {{ text-decoration: underline; }}
     </style>
 </head>
 <body>
@@ -2633,6 +3626,62 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     <span class="feature-tag {'tag-active' if ffmpeg_ready else 'tag-inactive'}">{'SẴN SÀNG' if ffmpeg_ready else 'CHƯA TÌM THẤY (Chạy start_server.bat)'}</span>
                 </li>
             </ul>
+        </div>
+
+        <div class="info-card">
+            <h3>🤖 Cấu hình Nguồn AI trả lời (Gemini &amp; các AI miễn phí dự phòng):</h3>
+            <p style="font-size:13px;color:#cbd5e1;margin-top:0;">
+                ESP32 có thể hỏi thẳng từ mạch hoặc gọi qua endpoint <code>/gemini_ask</code> (<code>/ai_ask</code>) trên server này.
+                Khi triển khai trên <b>Render</b>, nên lưu API Key vào biến môi trường (VD: <code>GEMINI_API_KEY</code>, <code>GROQ_API_KEY</code>, <code>OPENROUTER_API_KEY</code>...) để không bị mất khi server khởi động lại.
+            </p>
+            <label>Nguồn AI ưu tiên:</label><br>
+            <select id="aiProviderSelect" onchange="onDashboardAiProviderChange()">
+                <option value="auto">Tự động theo thứ tự ưu tiên bên dưới (Auto Fallback)</option>
+                <option value="gemini">Google Gemini (aistudio.google.com)</option>
+                <option value="groq">Groq Cloud (console.groq.com)</option>
+                <option value="openrouter">OpenRouter (:free models)</option>
+                <option value="cerebras">Cerebras Cloud (~1M tokens/ngày)</option>
+                <option value="mistral">Mistral AI (Free Mode)</option>
+                <option value="sambanova">SambaNova Cloud (Free Tier)</option>
+                <option value="nvidia">NVIDIA NIM (Free Credits)</option>
+                <option value="pollinations">Pollinations AI (Miễn phí không cần Key)</option>
+                <option value="custom">Custom OpenAI URL (Cloudflare / Ollama...)</option>
+            </select><br>
+
+            <label style="display:inline-flex;align-items:center;gap:8px;margin:4px 0 10px 0;cursor:pointer;">
+                <input type="checkbox" id="aiFallbackCheck">
+                <span>Tự động chuyển sang nguồn AI dự phòng nếu nguồn đang chọn lỗi / hết quota (401/429)</span>
+            </label><br>
+
+            <label>Thứ tự ưu tiên các nguồn AI (khi chạy Tự động hoặc Fallback):</label>
+            <ul id="aiOrderList" class="order-list"></ul>
+
+            <div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px;margin:10px 0;">
+                <div style="font-weight:bold;color:#38bdf8;margin-bottom:8px;">🔑 Cập nhật API Key &amp; Model cho từng nguồn:</div>
+                <label>Chọn nguồn muốn chỉnh:</label><br>
+                <select id="aiEditTarget" onchange="onAiEditTargetChange()"></select><br>
+                <div id="aiTargetHint" style="font-size:12px;color:#94a3b8;margin-bottom:8px;"></div>
+                <label>Chọn model gợi ý cho nguồn này:</label><br>
+                <select id="aiModelSelect" onchange="onDashboardModelPresetChange()"></select><br>
+                <label>Tên Model (chọn ở trên hoặc tự nhập tên model bất kỳ):</label><br>
+                <input type="text" id="aiModelInput" placeholder="VD: gemini-3.5-flash-lite" oninput="syncDashboardModelPresetFromInput()"><br>
+                <label>API Key mới (để trống nếu giữ nguyên key hiện tại hoặc đã cài Env Var):</label><br>
+                <input type="password" id="aiKeyInput" placeholder="Dán API Key vào đây..."><br>
+                <div id="aiCustomUrlBox" style="display:none;">
+                    <label>Custom OpenAI Chat Completions URL:</label><br>
+                    <input type="text" id="aiCustomUrlInput" placeholder="https://api.cloudflare.com/client/v4/accounts/.../ai/v1/chat/completions"><br>
+                </div>
+                <button type="button" onclick="saveAiConfig()">Lưu cấu hình AI</button>
+                <button type="button" class="btn-danger" onclick="clearSelectedAiKey()">Xóa Key đang lưu</button>
+                <div id="aiCfgStatus">Trạng thái cấu hình AI hiện tại: provider={SERVER_CONFIG.get('ai_provider')} | fallback={'BẬT' if SERVER_CONFIG.get('ai_enable_fallback') else 'TẮT'}</div>
+            </div>
+
+            <div style="margin-top:12px;">
+                <label>💬 Kiểm tra nhanh API AI ngay trên Server:</label><br>
+                <input type="text" id="aiTestPrompt" placeholder="Nhập câu hỏi test (VD: Thủ đô của Việt Nam là gì?)">
+                <button type="button" onclick="testAiAsk()">Hỏi thử AI</button>
+                <div id="aiTestResult">Bấm "Hỏi thử AI" để kiểm tra Gemini / Groq / OpenRouter / Pollinations...</div>
+            </div>
         </div>
 
         <div class="info-card">
@@ -2789,6 +3838,217 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     resDiv.innerText = 'Lỗi kết nối: ' + err;
                 }});
         }}
+
+        // ===== Multi-AI Config Logic =====
+        const DEFAULT_AI_ORDER = ['gemini', 'groq', 'openrouter', 'cerebras', 'mistral', 'sambanova', 'nvidia', 'pollinations', 'custom'];
+        let aiOrder = Array.isArray(initCfg.ai_fallback_order) && initCfg.ai_fallback_order.length
+            ? [...initCfg.ai_fallback_order]
+            : [...DEFAULT_AI_ORDER];
+        DEFAULT_AI_ORDER.forEach(p => {{ if (!aiOrder.includes(p)) aiOrder.push(p); }});
+        let aiDisabledSet = new Set(Array.isArray(initCfg.ai_disabled_providers) ? initCfg.ai_disabled_providers : []);
+        let aiModels = Object.assign({{}}, initCfg.ai_models || {{}});
+        let aiKeyStatus = Object.assign({{}}, initCfg.ai_key_status || {{}});
+
+        document.getElementById('aiProviderSelect').value = initCfg.ai_provider || 'auto';
+        document.getElementById('aiFallbackCheck').checked = (initCfg.ai_enable_fallback !== false);
+        document.getElementById('aiCustomUrlInput').value = initCfg.ai_custom_url || '';
+
+        const aiEditSel = document.getElementById('aiEditTarget');
+        DEFAULT_AI_ORDER.forEach(p => {{
+            const st = aiKeyStatus[p] || {{}};
+            const opt = document.createElement('option');
+            opt.value = p;
+            opt.textContent = st.label || p;
+            aiEditSel.appendChild(opt);
+        }});
+
+        function renderAiOrder() {{
+            const ul = document.getElementById('aiOrderList');
+            ul.innerHTML = '';
+            aiOrder.forEach((prov, idx) => {{
+                const st = aiKeyStatus[prov] || {{}};
+                const isEnabled = !aiDisabledSet.has(prov);
+                const badge = st.configured
+                    ? `<span class="feature-tag tag-active">${{st.source === 'env' ? 'ENV' : 'KEY'}}: ${{st.hint}}</span>`
+                    : (st.requires_key === false
+                        ? `<span class="feature-tag tag-active">Không cần Key</span>`
+                        : `<span class="feature-tag tag-inactive">Chưa có Key</span>`);
+                const li = document.createElement('li');
+                li.className = 'order-item' + (isEnabled ? '' : ' disabled');
+                li.innerHTML = `
+                    <div class="order-left">
+                        <span class="order-rank">${{idx + 1}}</span>
+                        <input type="checkbox" ${{isEnabled ? 'checked' : ''}} onchange="toggleAiProvider('${{prov}}', this.checked)">
+                        <span><b>${{st.label || prov}}</b> ${{badge}}</span>
+                    </div>
+                    <div class="order-btns">
+                        <button type="button" onclick="moveAiProvider(${{idx}}, -1)" ${{idx === 0 ? 'disabled' : ''}}>▲</button>
+                        <button type="button" onclick="moveAiProvider(${{idx}}, 1)" ${{idx === aiOrder.length - 1 ? 'disabled' : ''}}>▼</button>
+                    </div>
+                `;
+                ul.appendChild(li);
+            }});
+        }}
+
+        function moveAiProvider(index, delta) {{
+            const target = index + delta;
+            if (target < 0 || target >= aiOrder.length) return;
+            const tmp = aiOrder[index];
+            aiOrder[index] = aiOrder[target];
+            aiOrder[target] = tmp;
+            renderAiOrder();
+        }}
+
+        function toggleAiProvider(prov, checked) {{
+            if (checked) aiDisabledSet.delete(prov);
+            else aiDisabledSet.add(prov);
+            renderAiOrder();
+        }}
+
+        function onDashboardAiProviderChange() {{
+            const p = document.getElementById('aiProviderSelect').value;
+            if (p !== 'auto' && DEFAULT_AI_ORDER.includes(p)) {{
+                document.getElementById('aiEditTarget').value = p;
+                onAiEditTargetChange();
+            }}
+        }}
+
+        function populateDashboardModelSelect(prov) {{
+            const st = aiKeyStatus[prov] || {{}};
+            const sel = document.getElementById('aiModelSelect');
+            sel.innerHTML = '';
+            const defModel = st.default_model || '';
+            const models = Array.isArray(st.models) && st.models.length ? st.models : (defModel ? [defModel] : []);
+            models.forEach((m, idx) => {{
+                const opt = document.createElement('option');
+                opt.value = m;
+                opt.textContent = (idx === 0 || m === defModel) ? `${{m}} (Khuyên dùng)` : m;
+                sel.appendChild(opt);
+            }});
+            const cust = document.createElement('option');
+            cust.value = '__custom__';
+            cust.textContent = '✏️ Tự nhập tên model khác...';
+            sel.appendChild(cust);
+            syncDashboardModelPresetFromInput();
+        }}
+
+        function onDashboardModelPresetChange() {{
+            const val = document.getElementById('aiModelSelect').value;
+            if (val !== '__custom__') {{
+                document.getElementById('aiModelInput').value = val;
+            }} else {{
+                document.getElementById('aiModelInput').focus();
+            }}
+        }}
+
+        function syncDashboardModelPresetFromInput() {{
+            const cur = document.getElementById('aiModelInput').value.trim();
+            const sel = document.getElementById('aiModelSelect');
+            const opts = Array.from(sel.options).map(o => o.value);
+            if (opts.includes(cur)) {{
+                sel.value = cur;
+            }} else {{
+                sel.value = '__custom__';
+            }}
+        }}
+
+        function onAiEditTargetChange() {{
+            const prov = document.getElementById('aiEditTarget').value;
+            const st = aiKeyStatus[prov] || {{}};
+            document.getElementById('aiModelInput').value = aiModels[prov] || st.default_model || '';
+            populateDashboardModelSelect(prov);
+            document.getElementById('aiKeyInput').value = '';
+            document.getElementById('aiCustomUrlBox').style.display = (prov === 'custom') ? 'block' : 'none';
+            document.getElementById('aiTargetHint').innerHTML =
+                `${{st.note || ''}} | Biến môi trường Render: <code>${{st.env_var || ''}}</code> | ` +
+                `Trạng thái: <b>${{st.hint || 'Chưa cấu hình'}}</b> ` +
+                (st.signup_url ? `| <a class="ext-link" href="${{st.signup_url}}" target="_blank" rel="noopener">Lấy Free Key ↗</a>` : '');
+        }}
+
+        function saveAiConfig() {{
+            const targetProv = document.getElementById('aiEditTarget').value;
+            const modelVal = document.getElementById('aiModelInput').value.trim();
+            if (modelVal) aiModels[targetProv] = modelVal;
+
+            const payload = {{
+                ai_provider: document.getElementById('aiProviderSelect').value,
+                ai_enable_fallback: document.getElementById('aiFallbackCheck').checked,
+                ai_fallback_order: aiOrder,
+                ai_disabled_providers: Array.from(aiDisabledSet),
+                ai_models: aiModels,
+                ai_custom_url: document.getElementById('aiCustomUrlInput').value.trim()
+            }};
+            const newKey = document.getElementById('aiKeyInput').value.trim();
+            if (newKey) {{
+                payload.ai_set_key = {{ provider: targetProv, api_key: newKey }};
+            }}
+            const statusEl = document.getElementById('aiCfgStatus');
+            statusEl.innerText = 'Đang lưu cấu hình AI...';
+            fetch('/config', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify(payload)
+            }})
+                .then(r => r.json())
+                .then(data => {{
+                    if (data.config && data.config.ai_key_status) {{
+                        aiKeyStatus = data.config.ai_key_status;
+                        aiModels = data.config.ai_models || aiModels;
+                    }}
+                    document.getElementById('aiKeyInput').value = '';
+                    renderAiOrder();
+                    onAiEditTargetChange();
+                    statusEl.innerText = 'Đã lưu! Provider ưu tiên: ' + data.config.ai_provider + ' | Auto-Fallback: ' + (data.config.ai_enable_fallback ? 'BẬT' : 'TẮT');
+                }})
+                .catch(err => {{
+                    statusEl.innerText = 'Lỗi lưu cấu hình AI: ' + err;
+                }});
+        }}
+
+        function clearSelectedAiKey() {{
+            const targetProv = document.getElementById('aiEditTarget').value;
+            if (!confirm('Xóa API Key đang lưu trong file cấu hình cho ' + targetProv + '?')) return;
+            const statusEl = document.getElementById('aiCfgStatus');
+            fetch('/config', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ ai_clear_key: {{ provider: targetProv }} }})
+            }})
+                .then(r => r.json())
+                .then(data => {{
+                    if (data.config && data.config.ai_key_status) {{
+                        aiKeyStatus = data.config.ai_key_status;
+                    }}
+                    renderAiOrder();
+                    onAiEditTargetChange();
+                    statusEl.innerText = 'Đã xóa key cấu hình cho ' + targetProv + ' (nếu có ENV trên Render thì ENV vẫn còn hiệu lực).';
+                }})
+                .catch(err => {{
+                    statusEl.innerText = 'Lỗi xóa key: ' + err;
+                }});
+        }}
+
+        function testAiAsk() {{
+            const q = document.getElementById('aiTestPrompt').value.trim() || 'Thủ đô của Việt Nam là gì? Trả lời ngắn gọn.';
+            const prov = document.getElementById('aiProviderSelect').value;
+            const editTarget = document.getElementById('aiEditTarget').value;
+            const editedModel = document.getElementById('aiModelInput').value.trim();
+            const modelParam = (prov !== 'auto' && prov === editTarget && editedModel) ? ('&model=' + encodeURIComponent(editedModel)) : '';
+            const fb = document.getElementById('aiFallbackCheck').checked ? '1' : '0';
+            const resDiv = document.getElementById('aiTestResult');
+            resDiv.innerText = 'Đang gửi câu hỏi tới ' + prov + (modelParam ? (' (' + editedModel + ')') : '') + '...';
+            fetch('/ai_ask?q=' + encodeURIComponent(q) + '&provider=' + encodeURIComponent(prov) + modelParam + '&fallback=' + fb)
+                .then(r => r.json())
+                .then(data => {{
+                    resDiv.innerText = JSON.stringify(data, null, 2);
+                }})
+                .catch(err => {{
+                    resDiv.innerText = 'Lỗi kết nối: ' + err;
+                }});
+        }}
+
+        renderAiOrder();
+        onAiEditTargetChange();
     </script>
 </body>
 </html>"""
@@ -2816,6 +4076,8 @@ def main():
     print(f"[*] Zing MP3 / NCT       : {'BẬT' if REQUESTS_AVAILABLE else 'TẮT'}")
     print(f"[*] SoundCloud / YouTube : {'BẬT (yt-dlp, cookies=' + (cookie_label or 'không') + ')' if YTDLP_AVAILABLE else 'TẮT'}")
     print(f"[*] Lyrics LRCLib        : {'BẬT (lrclib.net)' if (REQUESTS_AVAILABLE and SERVER_CONFIG.get('enable_lyrics')) else 'TẮT mặc định (tối ưu RAM ESP32)'}")
+    ai_ready = [p for p, st in get_ai_key_status().items() if st.get('configured') or not st.get('requires_key')]
+    print(f"[*] AI Provider chính    : {SERVER_CONFIG.get('ai_provider')} (Fallback: {'BẬT' if SERVER_CONFIG.get('ai_enable_fallback') else 'TẮT'}, Sẵn sàng: {ai_ready})")
     ffmpeg_bin = get_ffmpeg_bin()
     print(f"[*] FFmpeg Transcoder    : {'SẴN SÀNG (' + ffmpeg_bin + f', {FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE})' if ffmpeg_bin else 'CHƯA CÓ (cần chạy start_server.bat)'}")
     print("-" * 65)
