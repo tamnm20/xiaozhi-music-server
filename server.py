@@ -171,6 +171,17 @@ LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
 ALL_ONLINE_SOURCES = ["upstream", "jiosaavn", "soundcloud", "youtube"]
+ALL_YOUTUBE_METHODS = ["ytdlp", "piped"]
+
+def _parse_youtube_methods(raw_val):
+    if isinstance(raw_val, str):
+        items = [x.strip().lower() for x in raw_val.split(",") if x.strip()]
+    elif isinstance(raw_val, list):
+        items = [str(x).strip().lower() for x in raw_val if str(x).strip()]
+    else:
+        items = ["ytdlp"]
+    cleaned = [x for x in dict.fromkeys(items) if x in ALL_YOUTUBE_METHODS]
+    return cleaned or ["ytdlp"]
 
 os.makedirs(MUSIC_DIR, exist_ok=True)
 os.makedirs(LYRICS_DIR, exist_ok=True)
@@ -207,6 +218,7 @@ SERVER_CONFIG = {
     "online_server_url": os.environ.get("ONLINE_MUSIC_SERVER_URL", "").strip().rstrip("/"),
     "search_priority": os.environ.get("MUSIC_SEARCH_PRIORITY", "online_first").strip().lower(),
     "source_order": _parse_source_list(os.environ.get("MUSIC_SOURCE_ORDER", ""), ALL_ONLINE_SOURCES),
+    "youtube_methods": _parse_youtube_methods(os.environ.get("YOUTUBE_METHODS", "ytdlp")),
     "disabled_sources": _parse_disabled_sources(os.environ.get("MUSIC_DISABLED_SOURCES", "")),
     "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
     "enable_lyrics": os.environ.get("ENABLE_MUSIC_LYRICS", "0").strip().lower() in ("1", "true", "yes"),
@@ -260,6 +272,8 @@ def load_server_config():
                 SERVER_CONFIG["search_priority"] = data["search_priority"]
             if "source_order" in data and not os.environ.get("MUSIC_SOURCE_ORDER"):
                 SERVER_CONFIG["source_order"] = _parse_source_list(data["source_order"], ALL_ONLINE_SOURCES)
+            if "youtube_methods" in data and not os.environ.get("YOUTUBE_METHODS"):
+                SERVER_CONFIG["youtube_methods"] = _parse_youtube_methods(data["youtube_methods"])
             if "disabled_sources" in data and not os.environ.get("MUSIC_DISABLED_SOURCES"):
                 SERVER_CONFIG["disabled_sources"] = _parse_disabled_sources(data["disabled_sources"])
             if "enable_cache" in data and not os.environ.get("ENABLE_MUSIC_CACHE"):
@@ -1394,6 +1408,212 @@ def search_youtube_split(query, artist=""):
 
 
 # -------------------------------------------------------------
+# 6D. RapidAPI YouTube Search & MP3 Stream (Chạy ổn định trên Render)
+# -------------------------------------------------------------
+# -------------------------------------------------------------
+# 6D. RapidAPI YouTube (youtube138 + youtube-mp36) - Không dùng yt-dlp
+# -------------------------------------------------------------
+def _clean_rapidapi_host(raw_host, default_host):
+    """Chuẩn hóa tên miền RapidAPI host (loại bỏ https:// hoặc dấu / dư thừa)"""
+    h = (raw_host or default_host).strip()
+    h = re.sub(r'^https?://', '', h, flags=re.IGNORECASE).strip('/')
+    if not h or h == "rapidapi.com":
+        return default_host
+    return h
+
+
+def _rapidapi_get_mp3_link(vid, rapid_key, mp3_host="youtube-mp36.p.rapidapi.com"):
+    """
+    Gọi https://rapidapi.com để lấy link MP3.
+    Tự động chờ nếu API trả về trạng thái 'processing'.
+    """
+    clean_host = _clean_rapidapi_host(mp3_host, "youtube-mp36.p.rapidapi.com")
+    url = f"https://{clean_host}/dl"
+    headers = {
+        "x-rapidapi-key": rapid_key,
+        "x-rapidapi-host": clean_host,
+    }
+
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, headers=headers, params={"id": vid}, timeout=10)
+            if resp.status_code != 200:
+                print(f"[RapidAPI-MP3] HTTP {resp.status_code} cho ID {vid}: {resp.text[:120]}")
+                return None, 0
+
+            data = resp.json()
+            status = str(data.get("status") or "").lower()
+            link = data.get("link") or data.get("url") or ""
+
+            if link and str(link).startswith("http"):
+                try:
+                    dur = int(float(data.get("duration") or 0))
+                except (TypeError, ValueError):
+                    dur = 0
+                return str(link), dur
+
+            if status == "processing":
+                print(f"[RapidAPI-MP3] Đang chuyển đổi MP3 cho ID {vid}, thử lại sau 1.5s ({attempt + 1}/3)...")
+                time.sleep(1.5)
+                continue
+
+            if data.get("msg"):
+                print(f"[RapidAPI-MP3] API phản hồi: {data.get('msg')}")
+            break
+        except Exception as e:
+            print(f"[RapidAPI-MP3] Lỗi kết nối ({clean_host}): {e}")
+            break
+
+    return None, 0
+
+
+def _rapidapi_search_youtube138(q, rapid_key, search_host="youtube138.p.rapidapi.com"):
+    """Tìm danh sách video qua https://rapidapi.com"""
+    clean_host = _clean_rapidapi_host(search_host, "youtube138.p.rapidapi.com")
+    url = f"https://{clean_host}/search/"
+    headers = {
+        "x-rapidapi-key": rapid_key,
+        "x-rapidapi-host": clean_host,
+    }
+    params = {"q": q, "hl": "vi", "gl": "VN"}
+
+    for attempt in range(2):
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=8)
+            if resp.status_code != 200:
+                print(f"[RapidAPI-Search] HTTP {resp.status_code}: {resp.text[:120]}")
+                return []
+
+            data = resp.json()
+            contents = data.get("contents") or []
+            results = []
+            for item in contents:
+                if not isinstance(item, dict):
+                    continue
+                # Chỉ lấy item là video (bỏ qua channel, playlist, shelf)
+                video = item.get("video")
+                if not isinstance(video, dict):
+                    continue
+                vid = video.get("videoId")
+                title = html_lib.unescape(str(video.get("title") or "")).strip()
+                if not vid or not title:
+                    continue
+
+                author_obj = video.get("author") or {}
+                uploader = (
+                    (author_obj.get("title") if isinstance(author_obj, dict) else "")
+                    or video.get("channelName")
+                    or "YouTube"
+                )
+                results.append({
+                    "id": vid,
+                    "title": title,
+                    "uploader": str(uploader).strip() or "YouTube",
+                })
+                if len(results) >= 8:
+                    break
+            return results
+        except requests.exceptions.Timeout:
+            print(f"[RapidAPI-Search] Timeout lần {attempt + 1}/2 trên {clean_host}, đang thử lại...")
+            continue
+        except Exception as e:
+            print(f"[RapidAPI-Search] Lỗi truy vấn ({clean_host}): {e}")
+            break
+
+    return []
+
+
+def search_piped_split(query, artist=""):
+    """
+    Lấy audio stream YouTube hoàn toàn qua RapidAPI (youtube138 + youtube-mp36).
+    """
+    if not REQUESTS_AVAILABLE:
+        print("[RapidAPI] Thiếu thư viện requests.")
+        return None, None
+
+    rapid_key = os.environ.get("RAPIDAPI_KEY", "").strip()
+    if not rapid_key:
+        print("[RapidAPI] Chưa cấu hình biến môi trường RAPIDAPI_KEY trên Render.")
+        return None, None
+
+    search_host = os.environ.get("RAPIDAPI_SEARCH_HOST", "youtube138.p.rapidapi.com")
+    mp3_host = os.environ.get("RAPIDAPI_MP3_HOST", "youtube-mp36.p.rapidapi.com")
+
+    q = f"{query} {artist}".strip()
+    print(f"[RapidAPI] Đang tìm kiếm '{q}' qua {search_host}...")
+
+    videos = _rapidapi_search_youtube138(q, rapid_key, search_host)
+    if not videos:
+        print(f"[RapidAPI] Không tìm thấy video nào cho '{q}'.")
+        return None, None
+
+    std_candidates = []
+    deriv_candidates = []
+    for v in videos:
+        if v["uploader"] == "YouTube" and artist:
+            v["uploader"] = artist
+        if is_derivative_version(query, artist, v["title"]):
+            deriv_candidates.append(v)
+        else:
+            std_candidates.append(v)
+
+    # Ưu tiên thử tối đa 2 ứng viên Bản Chuẩn trước
+    for cand in std_candidates[:2]:
+        mp3_link, dur = _rapidapi_get_mp3_link(cand["id"], rapid_key, mp3_host)
+        if mp3_link:
+            remember_stream_headers(mp3_link, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+            print(f"[RapidAPI] Tìm thấy bản chuẩn: {cand['title']} ({cand['uploader']})")
+            return {
+                "audio_url": mp3_link,
+                "title": cand["title"],
+                "safe_title": sanitize_filename(cand["title"]),
+                "artist": cand["uploader"],
+                "duration": dur,
+            }, None
+
+    # Dự phòng Remix/Cover cho Vòng 2
+    if not std_candidates and deriv_candidates:
+        cand = deriv_candidates[0]
+        mp3_link, dur = _rapidapi_get_mp3_link(cand["id"], rapid_key, mp3_host)
+        if mp3_link:
+            remember_stream_headers(mp3_link, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+            print(f"[RapidAPI] Chỉ thấy bản remix/cover: {cand['title']} (giữ dự phòng vòng 2)")
+            return None, {
+                "audio_url": mp3_link,
+                "title": cand["title"],
+                "safe_title": sanitize_filename(cand["title"]),
+                "artist": cand["uploader"],
+                "duration": dur,
+            }
+
+    print(f"[RapidAPI] Không lấy được luồng MP3 cho '{q}'.")
+    return None, None
+
+
+def search_youtube_methods(query, artist=""):
+    """
+    Chạy các phương thức YouTube theo đúng lựa chọn và thứ tự trên Web UI:
+      - Chọn 'ytdlp': chỉ gọi yt-dlp trực tiếp (search_youtube_split)
+      - Chọn 'piped': chỉ gọi RapidAPI (search_piped_split, không gọi yt-dlp)
+      - Chọn cả hai: chạy tuần tự theo thứ tự ưu tiên đã sắp xếp
+    """
+    methods = _parse_youtube_methods(SERVER_CONFIG.get("youtube_methods", ["ytdlp"]))
+    deferred = None
+    for method in methods:
+        if method == "ytdlp":
+            std, deriv = search_youtube_split(query, artist)
+        elif method == "piped":
+            std, deriv = search_piped_split(query, artist)
+        else:
+            continue
+        if std:
+            return std, None
+        if deriv and deferred is None:
+            deferred = deriv
+    return None, deferred
+
+
+# -------------------------------------------------------------
 # 7. HTTP Server Handler
 # -------------------------------------------------------------
 class MusicServerHandler(BaseHTTPRequestHandler):
@@ -1492,6 +1712,8 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             SERVER_CONFIG["search_priority"] = data["search_priority"]
         if "source_order" in data:
             SERVER_CONFIG["source_order"] = _parse_source_list(data["source_order"], ALL_ONLINE_SOURCES)
+        if "youtube_methods" in data:
+            SERVER_CONFIG["youtube_methods"] = _parse_youtube_methods(data["youtube_methods"])
         if "disabled_sources" in data:
             SERVER_CONFIG["disabled_sources"] = _parse_disabled_sources(data["disabled_sources"])
         if "enable_cache" in data:
@@ -1680,30 +1902,29 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                             }
 
                 elif src == "youtube":
-                    if YTDLP_AVAILABLE:
-                        yt_std, yt_deriv = search_youtube_split(song, artist)
-                        if yt_std:
-                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_std['audio_url'])}&title={urllib.parse.quote(yt_std['safe_title'] or yt_std['title'] or song)}&transcode=mp3"
-                            lyric_url = resolve_lyrics(song or yt_std['title'], yt_std['artist'] or artist, yt_std['safe_title'] or yt_std['title'] or song)
-                            return send_track_payload({
-                                "status": 200,
-                                "audio_url": proxy_audio_url,
-                                "lyric_url": lyric_url,
-                                "language": "vietnamese",
-                                "source": "youtube",
-                                "song_name": yt_std['title'] or song,
-                                "artist_name": yt_std['artist'] or artist or "YouTube",
-                                "duration": int(yt_std.get("duration") or 0),
-                            })
-                        if yt_deriv:
-                            proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_deriv['audio_url'])}&title={urllib.parse.quote(yt_deriv['safe_title'] or yt_deriv['title'] or song)}&transcode=mp3"
-                            deferred_payloads["youtube"] = {
-                                "audio_url": proxy_audio_url,
-                                "song_name": yt_deriv['title'] or song,
-                                "artist_name": yt_deriv['artist'] or artist or "YouTube",
-                                "cache_key": yt_deriv['safe_title'] or yt_deriv['title'] or song,
-                                "duration": int(yt_deriv.get("duration") or 0),
-                            }
+                    yt_std, yt_deriv = search_youtube_methods(song, artist)
+                    if yt_std:
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_std['audio_url'])}&title={urllib.parse.quote(yt_std['safe_title'] or yt_std['title'] or song)}&transcode=mp3"
+                        lyric_url = resolve_lyrics(song or yt_std['title'], yt_std['artist'] or artist, yt_std['safe_title'] or yt_std['title'] or song)
+                        return send_track_payload({
+                            "status": 200,
+                            "audio_url": proxy_audio_url,
+                            "lyric_url": lyric_url,
+                            "language": "vietnamese",
+                            "source": "youtube",
+                            "song_name": yt_std['title'] or song,
+                            "artist_name": yt_std['artist'] or artist or "YouTube",
+                            "duration": int(yt_std.get("duration") or 0),
+                        })
+                    if yt_deriv:
+                        proxy_audio_url = f"{base_url}/proxy_stream?url={urllib.parse.quote(yt_deriv['audio_url'])}&title={urllib.parse.quote(yt_deriv['safe_title'] or yt_deriv['title'] or song)}&transcode=mp3"
+                        deferred_payloads["youtube"] = {
+                            "audio_url": proxy_audio_url,
+                            "song_name": yt_deriv['title'] or song,
+                            "artist_name": yt_deriv['artist'] or artist or "YouTube",
+                            "cache_key": yt_deriv['safe_title'] or yt_deriv['title'] or song,
+                            "duration": int(yt_deriv.get("duration") or 0),
+                        }
 
             # -------------------------------------------------
             # VÒNG 2: Không nguồn nào có bản chuẩn -> Fallback sang bản Remix / Cover
@@ -2242,7 +2463,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             upstream: 'Upstream Server (/stream_pcm ngoài)',
             jiosaavn: 'JioSaavn (Nhạc Quốc tế / US-UK bản chuẩn)',
             soundcloud: 'SoundCloud (Miễn phí, lọc bỏ DRM Go+)',
-            youtube: 'YouTube / YouTube Music (yt-dlp trực tiếp)'
+            youtube: 'YouTube / YouTube Music'
         }};
 
         const DEFAULT_ORDER = ['upstream', 'jiosaavn', 'soundcloud', 'youtube'];
@@ -2253,6 +2474,8 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             if (!currentOrder.includes(s)) currentOrder.push(s);
         }});
         let disabledSet = new Set(Array.isArray(initCfg.disabled_sources) ? initCfg.disabled_sources : []);
+        let youtubeMethods = Array.isArray(initCfg.youtube_methods) && initCfg.youtube_methods.length ? [...initCfg.youtube_methods] : ['ytdlp'];
+        const YT_METHOD_LABELS = {{ ytdlp: 'yt-dlp trực tiếp (nhanh trên IP gia đình / có Cookies)', piped: 'Piped API (miễn phí, xoay vòng public instances)' }};
 
         document.getElementById('onlineUrlInput').value = initCfg.online_server_url || '';
         document.getElementById('prioritySelect').value = initCfg.search_priority || 'online_first';
@@ -2276,6 +2499,14 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         <button type="button" onclick="moveSource(${{idx}}, 1)" ${{idx === currentOrder.length - 1 ? 'disabled' : ''}}>▼</button>
                     </div>
                 `;
+                if (src === 'youtube') {{
+                    const methodsBox = document.createElement('div');
+                    methodsBox.style.cssText = 'margin:8px 0 4px 42px;padding:10px;border-left:2px solid #475569;background:#0f172a;border-radius:6px;';
+                    methodsBox.innerHTML = '<div style="font-size:12px;color:#94a3b8;margin-bottom:6px;">Phương thức riêng của nguồn YouTube (có thể bật một hoặc cả hai):</div>' +
+                        ['ytdlp', 'piped'].map(method => {{ const mi = youtubeMethods.indexOf(method); const enabled = mi >= 0; return `<div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap;"><label style="display:flex;align-items:center;gap:7px;flex:1;"><input type="checkbox" ${{enabled ? 'checked' : ''}} onchange="toggleYoutubeMethod('${{method}}', this.checked)"><span>${{YT_METHOD_LABELS[method]}}</span></label>${{enabled && youtubeMethods.length > 1 ? `<button type="button" onclick="moveYoutubeMethod(${{mi}}, -1)" ${{mi === 0 ? 'disabled' : ''}}>▲</button><button type="button" onclick="moveYoutubeMethod(${{mi}}, 1)" ${{mi === youtubeMethods.length - 1 ? 'disabled' : ''}}>▼</button><span style="font-size:11px;color:#94a3b8;">#${{mi + 1}}</span>` : ''}}</div>`; }}).join('');
+                    li.style.display = 'block';
+                    li.appendChild(methodsBox);
+                }}
                 ul.appendChild(li);
             }});
         }}
@@ -2298,6 +2529,18 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             renderSourceOrder();
         }}
 
+        function toggleYoutubeMethod(method, checked) {{
+            if (checked && !youtubeMethods.includes(method)) youtubeMethods.push(method);
+            if (!checked && youtubeMethods.length > 1) youtubeMethods = youtubeMethods.filter(x => x !== method);
+            renderSourceOrder();
+        }}
+        function moveYoutubeMethod(index, delta) {{
+            const target = index + delta;
+            if (target < 0 || target >= youtubeMethods.length) return;
+            [youtubeMethods[index], youtubeMethods[target]] = [youtubeMethods[target], youtubeMethods[index]];
+            renderSourceOrder();
+        }}
+
         renderSourceOrder();
 
         function saveConfig() {{
@@ -2311,7 +2554,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             fetch('/config', {{
                 method: 'POST',
                 headers: {{ 'Content-Type': 'application/json' }},
-                body: JSON.stringify({{ online_server_url, search_priority, source_order, disabled_sources, enable_cache }})
+                body: JSON.stringify({{ online_server_url, search_priority, source_order, disabled_sources, enable_cache, youtube_methods: youtubeMethods }})
             }})
                 .then(r => r.json())
                 .then(data => {{
