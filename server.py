@@ -170,8 +170,8 @@ MUSIC_DIR = os.path.join(BASE_DIR, "music")
 LYRICS_DIR = os.path.join(BASE_DIR, "lyrics")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
 LOCAL_AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.webm', '.opus')
-ALL_ONLINE_SOURCES = ["upstream", "jiosaavn", "soundcloud", "youtube"]
-ALL_YOUTUBE_METHODS = ["ytdlp", "piped"]
+ALL_ONLINE_SOURCES = ["upstream", "youtube", "soundcloud", "jiosaavn"]
+ALL_YOUTUBE_METHODS = ["piped", "ytdlp"]
 
 def _parse_youtube_methods(raw_val):
     if isinstance(raw_val, str):

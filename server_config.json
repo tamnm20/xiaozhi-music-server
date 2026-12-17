@@ -1,0 +1,16 @@
+{
+  "online_server_url": "",
+  "search_priority": "online_first",
+  "source_order": [
+    "upstream",
+    "youtube",
+    "soundcloud",
+    "jiosaavn"
+  ],
+  "youtube_methods": [
+    "piped"
+  ],
+  "disabled_sources": [],
+  "enable_cache": false,
+  "enable_lyrics": false
+}
