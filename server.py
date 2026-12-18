@@ -179,9 +179,9 @@ def _parse_youtube_methods(raw_val):
     elif isinstance(raw_val, list):
         items = [str(x).strip().lower() for x in raw_val if str(x).strip()]
     else:
-        items = ["ytdlp"]
+        items = ["piped"]
     cleaned = [x for x in dict.fromkeys(items) if x in ALL_YOUTUBE_METHODS]
-    return cleaned or ["ytdlp"]
+    return cleaned or ["piped"]
 
 os.makedirs(MUSIC_DIR, exist_ok=True)
 os.makedirs(LYRICS_DIR, exist_ok=True)
@@ -218,7 +218,7 @@ SERVER_CONFIG = {
     "online_server_url": os.environ.get("ONLINE_MUSIC_SERVER_URL", "").strip().rstrip("/"),
     "search_priority": os.environ.get("MUSIC_SEARCH_PRIORITY", "online_first").strip().lower(),
     "source_order": _parse_source_list(os.environ.get("MUSIC_SOURCE_ORDER", ""), ALL_ONLINE_SOURCES),
-    "youtube_methods": _parse_youtube_methods(os.environ.get("YOUTUBE_METHODS", "ytdlp")),
+    "youtube_methods": _parse_youtube_methods(os.environ.get("YOUTUBE_METHODS", "piped")),
     "disabled_sources": _parse_disabled_sources(os.environ.get("MUSIC_DISABLED_SOURCES", "")),
     "enable_cache": os.environ.get("ENABLE_MUSIC_CACHE", "0").strip().lower() in ("1", "true", "yes"),
     "enable_lyrics": os.environ.get("ENABLE_MUSIC_LYRICS", "0").strip().lower() in ("1", "true", "yes"),
@@ -1597,7 +1597,7 @@ def search_youtube_methods(query, artist=""):
       - Chọn 'piped': chỉ gọi RapidAPI (search_piped_split, không gọi yt-dlp)
       - Chọn cả hai: chạy tuần tự theo thứ tự ưu tiên đã sắp xếp
     """
-    methods = _parse_youtube_methods(SERVER_CONFIG.get("youtube_methods", ["ytdlp"]))
+    methods = _parse_youtube_methods(SERVER_CONFIG.get("youtube_methods", ["piped"]))
     deferred = None
     for method in methods:
         if method == "ytdlp":
@@ -1611,6 +1611,7 @@ def search_youtube_methods(query, artist=""):
         if deriv and deferred is None:
             deferred = deriv
     return None, deferred
+
 
 
 # -------------------------------------------------------------
@@ -2089,43 +2090,75 @@ class MusicServerHandler(BaseHTTPRequestHandler):
         print(f"[FFmpeg Transcode] Phát MP3 ({FFMPEG_SAMPLE_RATE}Hz {FFMPEG_CHANNELS}ch {FFMPEG_BITRATE}): {title or os.path.basename(target_url)}")
 
         is_remote = target_url.startswith(("http://", "https://"))
+        is_googlevideo = is_remote and ("googlevideo.com" in target_url.lower())
         saved_hdrs = get_stream_headers(target_url) if is_remote else {}
         ua = saved_hdrs.get("User-Agent", "")
-        if not ua and "googlevideo.com" in target_url.lower():
-            ua = "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1) gzip"
 
-        cmd = [ffmpeg_bin]
-        if is_remote:
+        yt_proc = None
+        if is_googlevideo and YTDLP_AVAILABLE:
+            yt_cmd = [sys.executable, "-m", "yt_dlp", "--no-part", "--no-warnings", "-q", "-o", "-", target_url]
             if ua:
-                cmd.extend(["-user_agent", ua])
-            extra_lines = []
-            for hk in ("Referer", "Origin", "Cookie"):
-                if saved_hdrs.get(hk):
-                    extra_lines.append(f"{hk}: {saved_hdrs[hk]}")
-            if extra_lines:
-                cmd.extend(["-headers", "\r\n".join(extra_lines) + "\r\n"])
-            cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
-        cmd.extend(get_ffmpeg_readrate_args(ffmpeg_bin))
-        cmd.extend([
-            "-loglevel", "error",
-            "-i", target_url,
-            "-vn",
-            "-acodec", "libmp3lame",
-            "-ar", FFMPEG_SAMPLE_RATE,
-            "-ac", FFMPEG_CHANNELS,
-            "-b:a", FFMPEG_BITRATE,
-            "-write_xing", "0",
-            "-id3v2_version", "0",
-            "-f", "mp3",
-            "pipe:1"
-        ])
+                yt_cmd.extend(["--user-agent", ua])
+            cmd = [
+                ffmpeg_bin,
+                "-loglevel", "error",
+                "-i", "pipe:0",
+                "-vn",
+                "-acodec", "libmp3lame",
+                "-ar", FFMPEG_SAMPLE_RATE,
+                "-ac", FFMPEG_CHANNELS,
+                "-b:a", FFMPEG_BITRATE,
+                "-write_xing", "0",
+                "-id3v2_version", "0",
+                "-f", "mp3",
+                "pipe:1"
+            ]
+            try:
+                yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                proc = subprocess.Popen(cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                yt_proc.stdout.close()
+            except Exception as e:
+                if yt_proc:
+                    try:
+                        yt_proc.kill()
+                    except Exception:
+                        pass
+                print(f"[FFmpeg Transcode] Lỗi khởi chạy yt-dlp pipe: {e}")
+                self.send_error(500, f"Pipe execution failed: {e}")
+                return
+        else:
+            cmd = [ffmpeg_bin]
+            if is_remote:
+                if ua:
+                    cmd.extend(["-user_agent", ua])
+                extra_lines = []
+                for hk in ("Referer", "Origin", "Cookie"):
+                    if saved_hdrs.get(hk):
+                        extra_lines.append(f"{hk}: {saved_hdrs[hk]}")
+                if extra_lines:
+                    cmd.extend(["-headers", "\r\n".join(extra_lines) + "\r\n"])
+                cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+            cmd.extend(get_ffmpeg_readrate_args(ffmpeg_bin))
+            cmd.extend([
+                "-loglevel", "error",
+                "-i", target_url,
+                "-vn",
+                "-acodec", "libmp3lame",
+                "-ar", FFMPEG_SAMPLE_RATE,
+                "-ac", FFMPEG_CHANNELS,
+                "-b:a", FFMPEG_BITRATE,
+                "-write_xing", "0",
+                "-id3v2_version", "0",
+                "-f", "mp3",
+                "pipe:1"
+            ])
 
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except Exception as e:
-            print(f"[FFmpeg Transcode] Lỗi khởi chạy FFmpeg: {e}")
-            self.send_error(500, f"FFmpeg execution failed: {e}")
-            return
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except Exception as e:
+                print(f"[FFmpeg Transcode] Lỗi khởi chạy FFmpeg: {e}")
+                self.send_error(500, f"FFmpeg execution failed: {e}")
+                return
 
         self.send_response(200)
         self.send_header("Content-Type", "audio/mpeg")
@@ -2165,6 +2198,8 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     proc.wait(timeout=3)
                 else:
                     proc.kill()
+                if yt_proc:
+                    yt_proc.kill()
                 if proc.stderr:
                     err_text = proc.stderr.read().decode("utf-8", errors="ignore").strip()
             except Exception:
@@ -2172,6 +2207,11 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     proc.kill()
                 except Exception:
                     pass
+                if yt_proc:
+                    try:
+                        yt_proc.kill()
+                    except Exception:
+                        pass
             if total_sent == 0 and err_text:
                 print(f"[FFmpeg Error] {err_text}")
             if cache_file:
@@ -2186,6 +2226,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                         pass
 
         print(f"[FFmpeg Transcode] Hoàn tất truyền {total_sent} bytes MP3 cho ESP32.")
+
 
     def stream_direct_mp3(self, target_url, title, enable_cache=None):
         """Stream trực tiếp MP3 gốc từ CDN về ESP32"""
@@ -2474,8 +2515,8 @@ class MusicServerHandler(BaseHTTPRequestHandler):
             if (!currentOrder.includes(s)) currentOrder.push(s);
         }});
         let disabledSet = new Set(Array.isArray(initCfg.disabled_sources) ? initCfg.disabled_sources : []);
-        let youtubeMethods = Array.isArray(initCfg.youtube_methods) && initCfg.youtube_methods.length ? [...initCfg.youtube_methods] : ['ytdlp'];
-        const YT_METHOD_LABELS = {{ ytdlp: 'yt-dlp trực tiếp (nhanh trên IP gia đình / có Cookies)', piped: 'Piped API (miễn phí, xoay vòng public instances)' }};
+        let youtubeMethods = Array.isArray(initCfg.youtube_methods) && initCfg.youtube_methods.length ? [...initCfg.youtube_methods] : ['piped'];
+        const YT_METHOD_LABELS = {{ piped: 'Piped / RapidAPI (chạy ổn định trên Render)', ytdlp: 'yt-dlp trực tiếp (nhanh trên IP gia đình / có Cookies)' }};
 
         document.getElementById('onlineUrlInput').value = initCfg.online_server_url || '';
         document.getElementById('prioritySelect').value = initCfg.search_priority || 'online_first';
@@ -2503,7 +2544,7 @@ class MusicServerHandler(BaseHTTPRequestHandler):
                     const methodsBox = document.createElement('div');
                     methodsBox.style.cssText = 'margin:8px 0 4px 42px;padding:10px;border-left:2px solid #475569;background:#0f172a;border-radius:6px;';
                     methodsBox.innerHTML = '<div style="font-size:12px;color:#94a3b8;margin-bottom:6px;">Phương thức riêng của nguồn YouTube (có thể bật một hoặc cả hai):</div>' +
-                        ['ytdlp', 'piped'].map(method => {{ const mi = youtubeMethods.indexOf(method); const enabled = mi >= 0; return `<div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap;"><label style="display:flex;align-items:center;gap:7px;flex:1;"><input type="checkbox" ${{enabled ? 'checked' : ''}} onchange="toggleYoutubeMethod('${{method}}', this.checked)"><span>${{YT_METHOD_LABELS[method]}}</span></label>${{enabled && youtubeMethods.length > 1 ? `<button type="button" onclick="moveYoutubeMethod(${{mi}}, -1)" ${{mi === 0 ? 'disabled' : ''}}>▲</button><button type="button" onclick="moveYoutubeMethod(${{mi}}, 1)" ${{mi === youtubeMethods.length - 1 ? 'disabled' : ''}}>▼</button><span style="font-size:11px;color:#94a3b8;">#${{mi + 1}}</span>` : ''}}</div>`; }}).join('');
+                        ['piped', 'ytdlp'].map(method => {{ const mi = youtubeMethods.indexOf(method); const enabled = mi >= 0; return `<div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap;"><label style="display:flex;align-items:center;gap:7px;flex:1;"><input type="checkbox" ${{enabled ? 'checked' : ''}} onchange="toggleYoutubeMethod('${{method}}', this.checked)"><span>${{YT_METHOD_LABELS[method]}}</span></label>${{enabled && youtubeMethods.length > 1 ? `<button type="button" onclick="moveYoutubeMethod(${{mi}}, -1)" ${{mi === 0 ? 'disabled' : ''}}>▲</button><button type="button" onclick="moveYoutubeMethod(${{mi}}, 1)" ${{mi === youtubeMethods.length - 1 ? 'disabled' : ''}}>▼</button><span style="font-size:11px;color:#94a3b8;">#${{mi + 1}}</span>` : ''}}</div>`; }}).join('');
                     li.style.display = 'block';
                     li.appendChild(methodsBox);
                 }}
